@@ -583,7 +583,7 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("YOLO 一体化工具 —— 采集·标注·训练·推理")
-        app_icon = QIcon(str(base.ASSETS_DIR / "logo" / "logo.png"))
+        app_icon = QIcon(os.path.join(base.ASSETS_DIR, "logo", "logo.png"))
         QApplication.setWindowIcon(app_icon)
         self.setWindowIcon(app_icon)
         self.resize(1280, 820)
