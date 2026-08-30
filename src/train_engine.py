@@ -26,6 +26,62 @@ def log(msg):
     print(msg, flush=True)
 
 
+# 离线缺字体时的补充来源（Arial.ttf / Arial.Unicode.ttf）：
+# check_font 会在 USER_CONFIG_DIR 找不到字体时联网下载。为保持离线，先从
+# 本机已装字体 / 历史 .config 缓存里拷一份到 USER_CONFIG_DIR，杜绝联网。
+_FONT_NAMES = ("Arial.Unicode.ttf", "Arial.ttf")
+
+
+def _seed_fonts():
+    import shutil
+    from matplotlib import font_manager
+    from ultralytics.utils import USER_CONFIG_DIR
+
+    os.makedirs(USER_CONFIG_DIR, exist_ok=True)
+    newly = []
+    for name in _FONT_NAMES:
+        dest = os.path.join(USER_CONFIG_DIR, name)
+        if os.path.isfile(dest):
+            continue
+        src = _find_local_font(font_manager, name)
+        if src:
+            try:
+                shutil.copyfile(src, dest)
+                newly.append(name)
+            except OSError:
+                pass
+    if newly:
+        log("[信息] 已本地预置字体（离线免下载）%s → %s" % (", ".join(newly), USER_CONFIG_DIR))
+
+
+def _find_local_font(font_manager, name):
+    # 1) 历史缓存：workspace/models/<Train>/... .config/Ultralytics/xxx.ttf
+    for root in (base.WORKSPACE_MODELS, base.WORKSPACE_DATASETS):
+        try:
+            for f in glob.glob(os.path.join(root, "**", ".config", "Ultralytics", name), recursive=True):
+                if os.path.isfile(f) and os.path.getsize(f) > 1000:
+                    return f
+        except Exception:
+            pass
+    # 2) 系统已装字体（Windows 常见 Arial / 等宽字体）
+    try:
+        for s in font_manager.findSystemFonts():
+            if os.path.basename(s).lower() == name.lower() and os.path.getsize(s) > 1000:
+                return s
+    except Exception:
+        pass
+    # 3) 同族任意已装字体作为后备（保证离线至少有一份字体可用）
+    try:
+        base_name = name.split(".")[0].lower()
+        for s in font_manager.findSystemFonts():
+            b = os.path.basename(s).lower()
+            if b.startswith(base_name) and os.path.getsize(s) > 1000:
+                return s
+    except Exception:
+        pass
+    return ""
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="ultralytics 训练引擎（离线）")
     ap.add_argument("--data", required=True, help="data.yaml")
@@ -35,8 +91,10 @@ def main(argv=None):
     ap.add_argument("--epochs", type=int, default=50)
     ap.add_argument("--batch", type=int, default=8)
     ap.add_argument("--device", default="cpu")
+    ap.add_argument("--workers", type=int, default=0, help="数据加载线程数（Windows 下建议 0，多核可调高）")
     ap.add_argument("--name", default="train", help="本次运行目录名")
     ap.add_argument("--resume", default="", help="续训：上一次训练工程目录 或 'auto'")
+    ap.add_argument("--stopfile", default="", help="停止信号文件：存在时在当前轮结束后停止并保存模型")
     a = ap.parse_args(argv)
 
     os.environ["YOLO_OFFLINE"] = "1"
@@ -44,17 +102,40 @@ def main(argv=None):
     os.environ["MPLBACKEND"] = "Agg"
     os.environ["ULTRALYTICS_HUB_API_KEY"] = "None"
     os.environ["HF_HUB_OFFLINE"] = "1"
-    os.environ["YOLO_CONFIG_DIR"] = os.path.join(a.out, ".config")
+    # 持久配置目录：settings.json 与字体缓存固定在此，训练全程零联网、可复用。
+    os.environ["YOLO_CONFIG_DIR"] = base.ULTRA_CONFIG_DIR
+    os.makedirs(base.ULTRA_CONFIG_DIR, exist_ok=True)
 
     if not os.path.isfile(a.data):
         log("[错误] data.yaml 不存在: %s" % a.data)
         return 1
     os.makedirs(a.out, exist_ok=True)
-    os.makedirs(os.path.join(a.out, ".config"), exist_ok=True)
 
     if not base.ensure_ultralytics():
         return 1
     from ultralytics import YOLO
+
+    _seed_fonts()
+
+    # 优雅停止：GUI 点击停止只写入 stopfile（哨兵文件，Windows 下不能对子进程发 SIGINT）。
+    # 在每个轮次结束后检查该文件；存在则置 trainer.stop=True，ultralytics 会完成本轮验证、
+    # 保存 best.pt 后在轮末退出 —— 即"等当前轮跑完再停"，模型不中断不损坏。
+    stopfile = a.stopfile
+    _stop_req = {"flag": False}
+
+
+    def _check_stop(trainer):
+        if _stop_req["flag"]:
+            return
+        if stopfile and os.path.isfile(stopfile):
+            _stop_req["flag"] = True
+            log("[信息] 收到停止信号：将在当前轮次结束后停止并保存 best.pt …")
+            try:
+                trainer.stop = True
+            except Exception:
+                pass
+
+    YOLO.add_callback("on_train_epoch_end", _check_stop)
 
     # device=auto → 交给 ultralytics 自动选择（有 GPU 用 GPU，否则 CPU）
     dev = "" if a.device in ("auto", "自动检测") else a.device
@@ -83,7 +164,7 @@ def main(argv=None):
         result = model.train(
             data=a.data, epochs=a.epochs, imgsz=a.imgsz, batch=a.batch,
             device=dev, project=a.out, name=a.name, exist_ok=True,
-            resume=True, plots=False, verbose=True, val=True, workers=0)
+            resume=True, plots=False, verbose=True, val=True, workers=a.workers)
     else:
         if not a.weights:
             log("[错误] 未续训时必须提供 --weights（基础权重）")
@@ -100,7 +181,14 @@ def main(argv=None):
         result = model.train(
             data=a.data, epochs=a.epochs, imgsz=a.imgsz, batch=a.batch,
             device=dev, project=a.out, name=a.name, exist_ok=True,
-            plots=False, verbose=True, save=True, val=True, workers=0)
+            plots=False, verbose=True, save=True, val=True, workers=a.workers)
+
+    # 清理停止信号文件，避免残留影响下次训练
+    if stopfile and os.path.exists(stopfile):
+        try:
+            os.remove(stopfile)
+        except OSError:
+            pass
 
     best = None
     if hasattr(result, "save_dir") and result.save_dir:

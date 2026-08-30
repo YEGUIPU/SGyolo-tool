@@ -147,10 +147,14 @@ def main(argv=None):
             bin_out = os.path.join(a.out, name + "_ncnn.bin")
             shutil.copy2(files["param"], param_out)
             shutil.copy2(files["bin"], bin_out)
+            metadata = None
             if files.get("yaml"):
-                shutil.copy2(files["yaml"], os.path.join(a.out, "metadata.yaml"))
+                # 原 ncnn 导出自带的 yaml（含类别 names），拷出并随 zip 打包，
+                # 供设备端插件识别类别名，避免标注退化为 0/1/2 占位。
+                metadata = os.path.join(a.out, "metadata.yaml")
+                shutil.copy2(files["yaml"], metadata)
             zip_path = os.path.join(a.out, name + "_ncnn.zip")
-            items = [param_out, bin_out]
+            items = [p for p in (param_out, bin_out, metadata) if p]
             with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as z:
                 for it in items:
                     z.write(it, os.path.basename(it))

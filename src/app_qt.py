@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 # Copyright (c) 2026 SGyolo-tool.
 # SPDX-License-Identifier: AGPL-3.0-or-later
@@ -26,11 +26,11 @@ import threading
 from PySide6.QtCore import Qt, QThread, QRect, QPoint, QTimer, Signal
 from PySide6.QtGui import QFont, QColor, QPainter, QPixmap, QImage, QPen, QKeySequence, QShortcut, QCursor, QIcon
 from PySide6.QtWidgets import (
-    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
+    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QFormLayout,
     QLabel, QPushButton, QLineEdit, QCheckBox, QListWidget, QListWidgetItem,
     QTextEdit, QFileDialog, QMessageBox, QGroupBox, QTabWidget, QSpinBox,
     QDoubleSpinBox, QComboBox, QSplitter, QScrollArea, QFrame, QSizePolicy, QInputDialog,
-    QDialog, QDialogButtonBox, QMenu, QColorDialog, QProgressDialog,
+    QDialog, QDialogButtonBox, QMenu, QColorDialog, QProgressDialog, QSystemTrayIcon,
 )
 
 import base
@@ -356,7 +356,13 @@ class ProjectManager:
         base.ensure_dirs()
         self.projects = base.load_json(base.PROJECTS_FILE, []) or []
         self.state = base.load_json(os.path.join(base.JSON_DIR, "current.json"), {}) or {}
-        self.current = base.WORKSPACE   # 项目固定为工具自有工作区目录，不支持选择项目
+        # 当前活动数据集目录；未创建数据集时为 ""（强制「先建空数据集→再采集/导入」）。
+        # 仅当所存路径确为 数据集的子目录 datasets/<名> 且仍存在时恢复，否则视为未创建，
+        # 避免把旧的 workspace 根/全局类误当活动数据集。
+        cur = (self.state.get("path") or "") if self.state else ""
+        is_dset = bool(cur) and os.path.isdir(cur) and \
+            os.path.dirname(cur.rstrip("\\/")) == base.WORKSPACE_DATASETS
+        self.current = cur if is_dset else ""
 
     def save_state(self):
         self.state["path"] = self.current
@@ -388,13 +394,15 @@ class ProjectManager:
         return os.path.join(self.current, name)
 
     def images_dir(self):
-        # 兼容两种目录形态：标准结构 current/images/；或用户直接把图片放根目录
+        # 数据集形态：当前活动数据集 current/ 内的 images/（采集、导入、标注、打包都在此内）
         if not self.current:
             return ""
         sub = os.path.join(self.current, "images")
         return sub if os.path.isdir(sub) else self.current
 
     def labels_dir(self):
+        if not self.current:
+            return ""
         return self.proj_dir("labels")
 
     def dataset_dir(self):
@@ -407,6 +415,23 @@ class ProjectManager:
     def next_dataset_dir(self, name="dataset"):
         """数据集根目录下自动递增的编号目录（dataset_001, …），绝不复用覆盖。"""
         return base.incremented_dir(self.dataset_dir(), name)
+
+    def new_dataset(self):
+        """生成一个全新自包含空数据集目录（images/ + labels/ + 空 classes.txt）并设为当前。
+        返回路径；失败返回空串。后续采集/导入/标注/打包都在此目录内闭环。"""
+        dset_dir = base.incremented_dir(self.dataset_dir(), "dataset")
+        try:
+            os.makedirs(os.path.join(dset_dir, "images"), exist_ok=True)
+            os.makedirs(os.path.join(dset_dir, "labels"), exist_ok=True)
+            cls = os.path.join(dset_dir, "classes.txt")
+            if not os.path.isfile(cls):
+                with open(cls, "w", encoding="utf-8") as fh:
+                    fh.write("")
+        except Exception:
+            return ""
+        self.current = dset_dir
+        self.save_state()
+        return dset_dir
 
     def latest_dataset(self):
         """返回最近一个数据集的 data.yaml（没有则空字符串）。"""
@@ -439,16 +464,24 @@ class ProjectManager:
         return self.proj_dir("runs")
 
     def classes_path(self):
+        if not self.current:
+            return ""
         return os.path.join(self.current, "classes.txt")
 
     def load_classes(self):
+        # 类别严格按当前数据集隔离：只读本数据集 classes.txt，不回退全局，
+        # 因此删除某数据集后其类别随之消失，不再残留全局默认类。
+        if not self.current:
+            return []
+        names = []
         if os.path.isfile(self.classes_path()):
-            names = [ln.strip() for ln in open(self.classes_path(), encoding="utf-8") if ln.strip()]
-            if names:
-                return names
-        return self.load_global_classes()
+            names = [ln.strip().lstrip("\ufeff") for ln in open(self.classes_path(), encoding="utf-8")
+                     if ln.strip()]
+        return names
 
     def save_classes(self, names):
+        if not self.current:
+            return
         with open(self.classes_path(), "w", encoding="utf-8") as fh:
             fh.write("\n".join(names) + ("\n" if names else ""))
         g = [{"id": i, "class": n} for i, n in enumerate(names)]
@@ -480,6 +513,8 @@ class ProjectManager:
 
     def list_images(self):
         exts = (".jpg", ".jpeg", ".png", ".bmp", ".webp")
+        if not self.images_dir():
+            return []
         return sorted(f for f in glob.glob(os.path.join(self.images_dir(), "*.*"))
                       if f.lower().endswith(exts))
 
@@ -562,19 +597,31 @@ class WinCapWorker(QThread):
 
     def run(self):
         import time
+        import traceback
         os.makedirs(self.out, exist_ok=True)
         n = 0
-        while True:
-            qimg, _geom = window_overlay.capture_window(self.hwnd)
-            if qimg is not None:
-                path = os.path.join(self.out, "win_%d.png" % _now_ms())
-                if qimg.save(path, "PNG"):
-                    self.saved.emit(path)
-                    n += 1
-            if self.loop and n >= self.loop:
-                break
-            if self._stop.wait(self.interval):
-                break
+        interval = self.interval if self.interval and self.interval > 0 else 0.1
+        try:
+            while True:
+                qimg, _geom = window_overlay.capture_window(self.hwnd)
+                if qimg is not None:
+                    path = os.path.join(self.out, "win_%d.png" % _now_ms())
+                    if qimg.save(path, "PNG"):
+                        self.saved.emit(path)
+                        n += 1
+                if self.loop and n >= self.loop:
+                    break
+                if self._stop.wait(interval):
+                    break
+        except Exception:
+            # 子线程异常不会经主线程 excepthook → 记录到 crash.log 避免静默闪退
+            try:
+                with open(os.path.join(base.TOOL_DIR, "crash.log"), "a", encoding="utf-8") as g:
+                    g.write("\n=== WIN CAPTURE THREAD ERROR ===\n")
+                    traceback.print_exc(file=g)
+            except Exception:
+                pass
+            n = -1
         self.finished_count.emit(n)
 
 
@@ -601,13 +648,95 @@ class MainWindow(QMainWindow):
         self.refresh_project_header()
         self.refresh_capture_images()
         self.statusBar().showMessage("就绪")
+        # 托盘常驻：点×只藏窗口不退出进程，避免误关导致训练中断且无法续训
+        self._tray = None
+        self._tray_exit = False
+        self._setup_tray()
+
+    def _setup_tray(self):
+        """创建系统托盘图标。无托盘环境则保持普通关闭行为。"""
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        self._tray_exit = False
+        app_icon = QIcon(os.path.join(base.ASSETS_DIR, "logo", "logo.png"))
+        tray = QSystemTrayIcon(app_icon, self)
+        tray.setToolTip("YOLO 一体化工具\n关闭窗口将最小化到托盘，后台任务（如训练）不中断")
+        menu = QMenu(self)
+        menu.addAction("显示主窗口").triggered.connect(self._tray_restore)
+        menu.addSeparator()
+        menu.addAction("退出").triggered.connect(self._tray_quit)
+        tray.setContextMenu(menu)
+        tray.activated.connect(self._on_tray_activated)
+        tray.show()
+        self._tray = tray
+
+    def _on_tray_activated(self, reason):
+        # 单击或双击托盘图标都恢复主窗口
+        if reason in (QSystemTrayIcon.ActivationReason.Trigger,
+                      QSystemTrayIcon.ActivationReason.DoubleClick):
+            self._tray_restore()
+
+    def _tray_restore(self):
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def _tray_quit(self):
+        if self._worker and self._worker.isRunning():
+            ret = QMessageBox.question(
+                self, "确认退出",
+                "后台有任务正在运行（可能是训练）。退出将中断该任务且无法续训，确定退出？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+            if ret != QMessageBox.StandardButton.Yes:
+                return
+        self._tray_exit = True
+        QApplication.quit()
 
     def closeEvent(self, e):
         try:
             save_cfg(capture_state(self))
         except Exception:
             pass
-        super().closeEvent(e)
+        # 无托盘环境或用户经托盘「退出」确认 → 正常关闭
+        if self._tray is None or self._tray_exit:
+            super().closeEvent(e)
+            return
+        # 点×只隐藏窗口，进程与后台任务继续运行
+        e.ignore()
+        self.hide()
+        self._tray.showMessage(
+            "YOLO 一体化工具",
+            "已最小化到系统托盘，程序仍在后台运行，训练不中断。\n双击托盘图标可恢复窗口。",
+            QSystemTrayIcon.MessageIcon.Information, 3000)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        try:
+            self._fit_cur_label()
+        except Exception:
+            pass
+
+    def _fit_cur_label(self):
+        """当前数据集路径自适应：随窗口宽度限制自身最大宽度，文本过长时自动缩小
+        字体，避免把顶部「截图采集/标注/训练/推理」页签挤到左边收缩。"""
+        from PySide6.QtGui import QFont, QFontMetrics
+        lb = self.lb_cur
+        tabs_w = self.tabs_w.width()
+        max_w = int(tabs_w * 0.42) if tabs_w > 220 else 230
+        max_w = max(130, min(max_w, 540))
+        lb.setMaximumWidth(max_w)
+        txt = lb.text()
+        if not txt:
+            return
+        base_f = QFont(self.font())
+        base_f.setPixelSize(13)
+        w_px = QFontMetrics(base_f).horizontalAdvance(txt) + 10
+        px = 13
+        if w_px > max_w:
+            px = max(8.0, 13.0 * max_w / w_px)
+        # 样式表优先于 setFont，故用内联样式设字号并保留 accent 色/加粗
+        lb.setStyleSheet("color:%s; font-weight:700; background:transparent; font-size:%dpx;"
+                         % (ACCENT, int(px)))
 
     # ---------- 布局 ----------
     def _build(self):
@@ -635,12 +764,16 @@ class MainWindow(QMainWindow):
         self.btn_newproj.setToolTip("在工作区 datasets/ 中生成一个全新编号数据集（dataset_001…），绝不覆盖")
         self.btn_theme = _btn("主题")
         self.btn_theme.setToolTip("切换亮色 / 暗色主题")
+        self.btn_del_dset = _btn("删除当前数据集", danger=True)
+        self.btn_del_dset.setToolTip("删除当前活动数据集（含其中的图片、类名、标注）。不可撤销！")
         self.btn_about = _btn("关于")
         self.btn_about.setToolTip("软件信息与开源协议说明")
         self.btn_newproj.clicked.connect(self._create_dataset_top)
         self.btn_theme.clicked.connect(self._toggle_theme)
+        self.btn_del_dset.clicked.connect(self._delete_current_dataset)
         self.btn_about.clicked.connect(self._show_about)
         bl.addWidget(self.btn_newproj)
+        bl.addWidget(self.btn_del_dset)
         bl.addWidget(self.btn_theme)
         bl.addWidget(self.btn_about)
         self.tabs_w.setCornerWidget(bar)
@@ -653,6 +786,10 @@ class MainWindow(QMainWindow):
                 self._sc_capture = w
             elif name == "标注":
                 self._sc_annotate = w
+            elif name == "训练":
+                self._sc_train = w
+            elif name == "推理":
+                self._sc_infer = w
             self.tabs_w.addTab(w, name)
         self.tabs_w.currentChanged.connect(self._on_tab_switched)
         root.addWidget(self.tabs_w, 1)
@@ -663,12 +800,71 @@ class MainWindow(QMainWindow):
         self._refresh_timer.start(1500)
 
     def _on_tab_switched(self, idx):
-        """切到标注页时，自动加载与采集页同路径(项目 images 目录)的图片，无需手选。"""
+        """切到标注页时自动加载对应图片；切到训练页时自动填当前数据集 data.yaml。"""
         if hasattr(self, "ann_canvas") and self.tabs_w.widget(idx) is self._sc_annotate:
             try:
                 self._ann_load_list()
             except Exception as e:
                 self.statusBar().showMessage("加载标注列表出错：%s" % e)
+        if hasattr(self, "tr_data") and getattr(self, "_sc_train", None) is not None \
+                and self.tabs_w.widget(idx) is self._sc_train:
+            try:
+                y = self._ensure_current_data_yaml(silent=True)
+                if y:
+                    self.tr_data.setText(y)
+            except Exception:
+                pass
+
+    def _current_data_yaml(self):
+        """当前活动数据集的 data.yaml（未生成/不存在返回空串）。"""
+        cur = self.pm.current
+        if not cur:
+            return ""
+        y = os.path.join(cur, "data.yaml")
+        return y if os.path.isfile(y) else ""
+
+    def _ensure_current_data_yaml(self, silent=False):
+        """确保当前数据集已就绪供训练：data.yaml 存在直接返回；
+        当前数据集已有图片+类别+标注但缺 data.yaml → 就地自动生成（含 train/val 划分）；
+        不满足则返回 ''。silent=True 用于切页时的静默触发，失败不强弹窗。"""
+        cur = self.pm.current
+        if not cur or not os.path.isdir(cur):
+            return ""
+        y = os.path.join(cur, "data.yaml")
+        if os.path.isfile(y):
+            return y
+        try:
+            n_img, n_lab = self.pm.image_status() if hasattr(self.pm, "image_status") else (0, 0)
+            names = self.pm.load_classes()
+            if n_img <= 0 or n_lab <= 0 or not names:
+                return ""
+        except Exception:
+            return ""
+        val = 0.2
+        try:
+            if hasattr(self, "ds_val"):
+                val = float(self.ds_val.value())
+        except Exception:
+            pass
+        import subprocess
+        args = [base.ENV_PYTHON, base.script("data_factory.py"),
+                "--images", self.pm.images_dir(),
+                "--classes", self.pm.classes_path(),
+                "--labels", self.pm.labels_dir(),
+                "--out", cur, "--val", str(val)]
+        try:
+            r = subprocess.run(args, capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", timeout=600)
+            if r.returncode == 0 and os.path.isfile(y):
+                return y
+            if not silent:
+                tail = [ln for ln in (r.stdout or "").splitlines() if ln.strip()]
+                info = tail[-1] if tail else ("退出码 %s" % r.returncode)
+                self.statusBar().showMessage("自动生成 data.yaml 失败：%s" % info)
+        except Exception as e:
+            if not silent:
+                self.statusBar().showMessage("自动生成 data.yaml 失败：%s" % e)
+        return ""
 
     def _append_log(self, widget, text):
         if widget:
@@ -679,11 +875,14 @@ class MainWindow(QMainWindow):
     def refresh_project_header(self):
         if self.pm.current and os.path.isdir(self.pm.current):
             n_img, n_lab = self.pm.image_status()
-            self.lb_cur.setText("当前项目：%s  　图片 %d 张 / 已标注 %d 张" % (self.pm.current, n_img, n_lab))
+            self.lb_cur.setText("当前数据集：%s  　图片 %d 张 / 已标注 %d 张" % (self.pm.current, n_img, n_lab))
+            self.lb_cur.setToolTip(self.pm.current)
         else:
-            self.lb_cur.setText("当前项目：%s（默认工作区）" % base.WORKSPACE)
+            self.lb_cur.setText("未创建数据集　→　点右上「创建数据集」开始")
+            self.lb_cur.setToolTip("")
+        self._fit_cur_label()
 
-    def _run_async(self, engine_script, args, log_widget, on_done=None, cwd=None):
+    def _run_async(self, engine_script, args, log_widget, on_done=None, cwd=None, on_exit=None):
         if self._worker and self._worker.isRunning():
             QMessageBox.information(self, "提示", "已有任务在运行，请稍候")
             return None
@@ -701,6 +900,8 @@ class MainWindow(QMainWindow):
             if rc == 0 and on_done:
                 on_done()
             self.refresh_project_header()
+            if on_exit:
+                on_exit(rc)
         w.line.connect(on_line)
         w.done.connect(on_done2)
         w.start()
@@ -708,16 +909,69 @@ class MainWindow(QMainWindow):
 
     # ---------- 项目（固定为工作区目录，仅负责生成数据集） ----------
     def _create_dataset_top(self):
-        """顶部「创建数据集」：跳到标注页并按默认路径生成一个新编号数据集。"""
-        if hasattr(self, "aa_log") and hasattr(self, "ds_out"):
-            try:
-                self.tabs_w.setCurrentWidget(self._sc_annotate)
-            except Exception:
-                pass
+        """顶部「创建数据集」：一次性生成空的自包含数据集目录并设为当前，
+        随后跳到「截图采集」页让用户采集/导入图片（先建空数据集，再灌图片）。"""
+        dset = self.pm.new_dataset()
+        if not dset:
+            QMessageBox.information(self, "提示", "创建数据集失败，请检查磁盘空间")
+            return
+        self.refresh_project_header()
+        lg = getattr(self, "cap_log", None)
+        self._append_log(lg, "✔ 已创建空数据集：%s" % dset)
+        if lg:
+            self._append_log(lg, "现在请在「截图采集」页采集 / 导入图片到这个数据集。")
+        try:
+            self.tabs_w.setCurrentWidget(self._sc_capture)
+        except Exception:
+            pass
+        try:
+            if hasattr(self, "ann_canvas"):
+                self._ann_load_list()
+        except Exception:
+            pass
+        try:
             self._default_ds_paths()
-            self._ds_run()
-        else:
-            QMessageBox.information(self, "提示", "页面尚未就绪，请稍后再试")
+            self._refresh_classes()
+        except Exception:
+            pass
+
+    def _delete_current_dataset(self):
+        """删除当前活动数据集目录（图片/类名/标注一并删除），并清空当前态。"""
+        cur = self.pm.current
+        if not cur or not os.path.isdir(cur):
+            QMessageBox.information(self, "提示", "当前没有活动数据集可删除")
+            return
+        base_name = os.path.basename(cur)
+        if QMessageBox.question(
+                self, "确认",
+                "确定删除当前数据集「%s」？\n其中的图片、类名、标注将一并删除，不可撤销！" % base_name,
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            import shutil as _sh
+            _sh.rmtree(cur, ignore_errors=True)
+        except Exception as e:
+            QMessageBox.warning(self, "删除失败", "未能完全删除：%s" % e)
+        self.pm.current = ""
+        self.pm.save_state()
+        self.refresh_project_header()
+        try:
+            self._refresh_classes()
+        except Exception:
+            pass
+        # 清除采集预览与列表、标注图片列表，确保删除后界面无残留
+        self.cap_loaded = ""
+        try:
+            self.cap_preview.clear()
+            self.lb_cap_name.setText("暂无图片")
+        except Exception:
+            pass
+        self.refresh_capture_images()
+        try:
+            self._ann_load_list()
+        except Exception:
+            pass
+        self.statusBar().showMessage("已删除数据集：%s" % base_name)
 
     def _pick_dir_into(self, le):
         p = QFileDialog.getExistingDirectory(self, "选择目录")
@@ -995,10 +1249,27 @@ class MainWindow(QMainWindow):
         top_scroll = _wrap_scroll(top_scroll_w, min_w=280)
         ll.addWidget(top_scroll, 1)
 
-        # 已采集图片：最底部卡片（常显、随窗口伸缩）
-        card_imgs = _card("已采集图片")
+        # 已采集图片：标题与「一键复制副本」按钮同一行
+        card_imgs = QFrame()
+        card_imgs.setObjectName("card")
+        clay = QVBoxLayout(card_imgs)
+        clay.setContentsMargins(12, 10, 12, 12)
+        clay.setSpacing(6)
+        head = QHBoxLayout(); head.setSpacing(6)
+        head_t = QLabel("已采集图片")
+        head_t.setObjectName("cardTitle"); head_t.setWordWrap(True)
+        head_t.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
+        head.addWidget(head_t, 1)
+        self.btn_cap_dupall = _btn("一键复制全部副本")
+        self.btn_cap_dupall.setToolTip("把当前已采集的每张图片各复制一份副本（_copy 后缀）并加入已采集列表")
+        self.btn_cap_dupall.clicked.connect(self._cap_dup_images)
+        head.addWidget(self.btn_cap_dupall)
+        clay.addLayout(head)
         self.cap_imgs = QListWidget()
-        card_imgs.lay.addWidget(self.cap_imgs)
+        self.cap_imgs.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.cap_imgs.customContextMenuRequested.connect(self._cap_img_menu)
+        clay.addWidget(self.cap_imgs)
+        card_imgs.lay = clay
         ll.addWidget(card_imgs, 1)
 
         # 日志固定在左下
@@ -1144,13 +1415,18 @@ class MainWindow(QMainWindow):
     def _cap_pick_window(self):
         dlg = window_overlay.WindowPicker(self)
         if dlg.exec():
+            if window_overlay.owns_window(dlg.hwnd):
+                QMessageBox.warning(self, "提示",
+                                    "不能采集本工具自身的窗口（Qt6 GPU 渲染，PrintWindow 采集会闪退）。\n"
+                                    "请选择其它窗口，例如投屏/scrcpy 镜像窗口、模拟器或记事本。")
+                return
             self._cap_win_hwnd = dlg.hwnd
             self.cap_win.setText("已选：%s" % dlg.title)
             self._append_log(self.cap_log, "[窗口] 已选定「%s」作为窗口截屏目标。" % dlg.title)
 
     def _cap_win_run(self):
         if not self.pm.current:
-            QMessageBox.information(self, "提示", "请先新建/选择项目")
+            QMessageBox.information(self, "提示", "请先点右上「创建数据集」")
             return
         hwnd = getattr(self, "_cap_win_hwnd", 0)
         if not hwnd:
@@ -1163,7 +1439,8 @@ class MainWindow(QMainWindow):
             return
         out = self.pm.images_dir()
         w = WinCapWorker(hwnd, out, self.cap_adb_loop.value(), self.cap_adb_int.value())
-        w.saved.connect(lambda p: None)
+        # 逐帧实时显示到预览区；完成后 refresh_capture_images 会同步列表并定位到最新一张
+        w.saved.connect(self._cap_show_img)
         w.finished_count.connect(self._on_win_cap_done)
         self._cap_win_worker = w
         w.start()
@@ -1173,11 +1450,14 @@ class MainWindow(QMainWindow):
         self._cap_win_worker = None
         self.refresh_capture_images()
         self.refresh_project_header()
-        self._append_log(self.cap_log, "✔ 窗口采集完成，共 %d 张" % n)
+        if n < 0:
+            self._append_log(self.cap_log, "✘ 窗口采集异常中断，已停。详细原因见工具目录 crash.log。")
+        else:
+            self._append_log(self.cap_log, "✔ 窗口采集完成，共 %d 张" % n)
 
     def _adb_cap_run(self):
         if not self.pm.current:
-            QMessageBox.information(self, "提示", "请先新建/选择项目")
+            QMessageBox.information(self, "提示", "请先点右上「创建数据集」")
             return
         dev = self.cap_adb_dev.currentData() or ""
         if not dev:
@@ -1217,7 +1497,7 @@ class MainWindow(QMainWindow):
 
     def _start_shot(self, mode):
         if not self.pm.current:
-            QMessageBox.information(self, "提示", "请先新建/选择项目")
+            QMessageBox.information(self, "提示", "请先点右上「创建数据集」")
             return
         if mode == "full":
             self._region = None
@@ -1265,7 +1545,7 @@ class MainWindow(QMainWindow):
     def _import_images(self):
         """批量导入一个文件夹里所有的图片到项目 images 目录（与采集、标注统一路径）。"""
         if not self.pm.current:
-            QMessageBox.information(self, "提示", "请先新建/选择项目")
+            QMessageBox.information(self, "提示", "请先点右上「创建数据集」")
             return
         src = QFileDialog.getExistingDirectory(self, "选择要导入的图片文件夹")
         if not src:
@@ -1300,10 +1580,84 @@ class MainWindow(QMainWindow):
     # ---- 预览 ----
     def refresh_capture_images(self):
         self.cap_imgs.clear()
-        if not self.pm.current or not os.path.isdir(self.pm.images_dir()):
-            return
-        for p in self.pm.list_images():
+        items = self.pm.list_images() if (self.pm.current
+                                          and os.path.isdir(self.pm.images_dir())) else []
+        for p in items:
             self.cap_imgs.addItem(os.path.basename(p))
+        # 自动显示最新一张截图（右侧列表同步高亮到最新）
+        if items:
+            try:
+                self._cap_show_img(items[-1])
+                self.cap_imgs.setCurrentRow(len(items) - 1)
+            except Exception:
+                pass
+
+    def _cap_img_menu(self, pos):
+        """右键已采集图片 → 弹窗删除该图片（连同对应标注）。"""
+        if not self.pm.current:
+            return
+        item = self.cap_imgs.itemAt(pos)
+        if item is None:
+            return
+        path = os.path.join(self.pm.images_dir(), item.text())
+        menu = QMenu(self)
+        act = menu.addAction("删除此图片")
+        act2 = menu.addAction("删除此图片及标注")
+        cho = menu.exec(self.cap_imgs.mapToGlobal(pos))
+        if cho in (act, act2):
+            self._delete_captured(path, with_label=(cho is act2))
+
+    def _delete_captured(self, img_path, with_label=False):
+        name = os.path.basename(img_path)
+        if QMessageBox.question(
+                self, "确认",
+                "确定删除图片「%s」%s？不可撤销！" % (name, "及其标注文件" if with_label else ""),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            return
+        rm = []
+        if with_label:
+            stem = os.path.splitext(name)[0]
+            for f in (os.path.join(self.pm.labels_dir(), stem + ".txt"),
+                      os.path.join(self.pm.labels_dir(), stem + ".json")):
+                if os.path.isfile(f):
+                    rm.append(f)
+        if os.path.isfile(img_path):
+            rm.append(img_path)
+        for f in rm:
+            try:
+                os.remove(f)
+            except OSError as e:
+                QMessageBox.warning(self, "删除失败", "%s" % e)
+        self._append_log(self.cap_log, "✔ 已删除%s：%s" % ("图片及标注" if with_label else "图片", name))
+        self.refresh_capture_images()
+        self.refresh_project_header()
+
+    def _cap_dup_images(self):
+        """一键把当前已采集的每张图片复制一份副本（_copy 后缀）并加入已采集列表。"""
+        if not self.pm.current:
+            QMessageBox.information(self, "提示", "请先点右上「创建数据集」")
+            return
+        items = self.pm.list_images()
+        if not items:
+            QMessageBox.information(self, "提示", "当前已采集图片为空，无需复制")
+            return
+        tgt = self.pm.images_dir()
+        n = 0
+        for p in items:
+            stem, ext = os.path.splitext(p)
+            out = "%s_copy%s" % (stem, ext)
+            k = 2
+            while os.path.exists(out):
+                out = "%s_copy%d%s" % (stem, k, ext)
+                k += 1
+            try:
+                shutil.copyfile(p, out)
+                n += 1
+            except Exception as e:
+                self._append_log(self.cap_log, "复制失败 %s：%s" % (os.path.basename(p), e))
+        self._append_log(self.cap_log, "✔ 已为 %d 张已采集图片创建副本 → %s" % (n, tgt))
+        self.refresh_capture_images()
+        self.refresh_project_header()
 
     def _cap_fit(self):
         if not self.cap_loaded or not os.path.isfile(self.cap_loaded):
@@ -1327,7 +1681,11 @@ class MainWindow(QMainWindow):
         if not os.path.isfile(path):
             return
         self.cap_loaded = path
-        self.lb_cap_name.setText(os.path.basename(path))
+        pix = QPixmap(path)
+        if pix.isNull():
+            self.lb_cap_name.setText(os.path.basename(path))
+        else:
+            self.lb_cap_name.setText("%s  (%d×%d)" % (os.path.basename(path), pix.width(), pix.height()))
         self._cap_fit()
 
     def _cap_step(self, d):
@@ -1374,9 +1732,9 @@ class MainWindow(QMainWindow):
         gl.addWidget(self.lst_cls)
         brow = QHBoxLayout()
         self.btn_del_cls = _btn("删除选中")
-        self.btn_reorder_cls = _btn("重排保存")
+        self.btn_clear_cls = _btn("清空全部", danger=True)
         brow.addWidget(self.btn_del_cls)
-        brow.addWidget(self.btn_reorder_cls)
+        brow.addWidget(self.btn_clear_cls)
         brow.addStretch(1)
         gl.addLayout(brow)
         ll.addWidget(card_cls)
@@ -1592,7 +1950,7 @@ class MainWindow(QMainWindow):
 
         badd.clicked.connect(self._add_class)
         self.btn_del_cls.clicked.connect(self._del_class)
-        self.btn_reorder_cls.clicked.connect(self._reorder_class)
+        self.btn_clear_cls.clicked.connect(self._clear_classes)
         self.btn_rect.clicked.connect(lambda: self._ann_mode("rect"))
         self.btn_poly.clicked.connect(lambda: self._ann_mode("polygon"))
         self.btn_del.clicked.connect(self._ann_delete)
@@ -1659,6 +2017,9 @@ class MainWindow(QMainWindow):
         self.ann_canvas.apply_class_colors(cmap)
 
     def _add_class(self):
+        if not self.pm.current:
+            QMessageBox.information(self, "提示", "请先点右上「创建数据集」再添加类别")
+            return
         name = self.edt_cls.text().strip()
         if not name:
             return
@@ -1679,7 +2040,7 @@ class MainWindow(QMainWindow):
         names = self.pm.load_classes()
         cid = cur.data(Qt.ItemDataRole.UserRole)
         name = names[cid] if 0 <= cid < len(names) else ""
-        if QMessageBox.question(self, "确认", "删除类别「%s」？\n删除后其标注将失效，需重排。是否继续？" % name,
+        if QMessageBox.question(self, "确认", "删除类别「%s」？\n删除后其已有标注将失效。是否继续？" % name,
                                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
             return
         if 0 <= cid < len(names):
@@ -1687,13 +2048,18 @@ class MainWindow(QMainWindow):
         self.pm.save_classes(names)
         self._refresh_classes()
 
-    def _reorder_class(self):
-        names = [self.pm.load_classes()[it.data(Qt.ItemDataRole.UserRole)]
-                 for i in range(self.lst_cls.count())
-                 if (it := self.lst_cls.item(i)).data(Qt.ItemDataRole.UserRole) is not None]
-        self.pm.save_classes(list(dict.fromkeys(names)))
+    def _clear_classes(self):
+        names = self.pm.load_classes()
+        if not names:
+            QMessageBox.information(self, "提示", "当前没有任何类别可清空")
+            return
+        if QMessageBox.question(self, "确认",
+                                "确定清空当前数据集的全部类别？\n所有已有标注将失效（不可撤销）。",
+                                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            return
+        self.pm.save_classes([])
         self._refresh_classes()
-        QMessageBox.information(self, "完成", "类别已按顺序重排（0 开始连续）。")
+        self.statusBar().showMessage("已清空当前数据集全部类别")
 
     def _on_class_check(self, item):
         """左侧类别勾选=单选。勾选后拉框直接使用该类别，不再弹窗。"""
@@ -2052,6 +2418,16 @@ class MainWindow(QMainWindow):
         try:
             if not hasattr(self, "ann_all") or not hasattr(self, "ck_autosave"):
                 return
+            if self.pm.current and not os.path.isdir(self.pm.current):
+                # 当前活动数据集目录已被外部删除 → 重置为未创建态，避免残留类/路径
+                self.pm.current = ""
+                self.pm.save_state()
+                self.refresh_project_header()
+                try:
+                    self._refresh_classes()
+                except Exception:
+                    pass
+                return
             disk = self.pm.list_images()
             if disk != self.ann_all:
                 self._ann_load_list()
@@ -2220,7 +2596,7 @@ class MainWindow(QMainWindow):
 
     def _auto_run(self):
         if not self.pm.current:
-            QMessageBox.information(self, "提示", "请先选择项目")
+            QMessageBox.information(self, "提示", "请先点右上「创建数据集」")
             return
         det = self._resolve_model(self.aa_det.currentData() or self.aa_det.currentText())
         mode = "fast" if "fast" in self.aa_mode.currentText() else "seg"
@@ -2231,47 +2607,70 @@ class MainWindow(QMainWindow):
             args += ["--sam", self.aa_sam.text().strip()]
 
         def done():
+            self._sync_classes_from_labels()
             if hasattr(self, "ann_canvas"):
                 self._ann_load_list()
             self.refresh_project_header()
         self._run_async("annotate_engine.py", args, self.aa_log, on_done=done)
+
+    def _sync_classes_from_labels(self):
+        """自动标注完成后，把引擎从检测模型写出的 classes.txt（模型类别名）
+        同步为项目类别，使标签 id ↔ classes.txt 行号一一对应、可直接生成数据集。
+        无项目或引擎未产出类别文件时静默跳过。"""
+        if not self.pm.current:
+            return
+        p = os.path.join(self.pm.labels_dir(), "classes.txt")
+        if not os.path.isfile(p):
+            return
+        with open(p, encoding="utf-8") as fh:
+            names = [ln.strip().lstrip("\ufeff") for ln in fh if ln.strip()]
+        if not names:
+            return
+        self.pm.save_classes(names)
+        self.aa_log.append("已自动同步 %d 个类别（来自检测模型）→ %s"
+                           % (len(names), self.pm.classes_path()))
 
     def _default_ds_paths(self):
         if not self.pm.current:
             return
         self.ds_imgdir.setText(self.pm.images_dir())
         self.ds_cls.setText(self.pm.classes_path())
-        self.ds_out.setText(self.pm.next_dataset_dir("dataset"))
+        self.ds_out.setText(self.pm.current)
 
     def _ensure_classes_file(self):
-        """数据集引擎要求 classes.txt 实体存在；缺失时从已知类别物化生成，
-        避免「经典」报错 classes.txt 不存在。若无任何类别则提示用户先添加。"""
+        """数据集引擎要求 classes.txt 实体存在且有类别；为空则提示先加类别。"""
         cls = self.ds_cls.text() or self.pm.classes_path()
-        if os.path.isfile(cls):
+        names = []
+        if cls and os.path.isfile(cls):
+            names = [ln.strip().lstrip("\ufeff") for ln in open(cls, encoding="utf-8") if ln.strip()]
+        if names:
             return True
         names = self.pm.load_classes()
         if not names:
             QMessageBox.warning(self, "提示",
-                                "尚未定义任何类别，请先在「标注」页添加类别，再生成数据集。")
+                                "尚未定义任何类别，请先「添加类别」或「自动标注」后再生成数据集。")
             return False
-        os.makedirs(self.pm.current, exist_ok=True)
+        if self.pm.current:
+            os.makedirs(self.pm.current, exist_ok=True)
         self.pm.save_classes(names)
         if not self.ds_cls.text().strip():
             self.ds_cls.setText(self.pm.classes_path())
         return True
 
     def _ds_run(self):
-        # 数据集直接生成在工作区 datasets/<dataset>_NNN（自动递增，绝不覆盖）
-        out = self.pm.next_dataset_dir("dataset") if self.pm.current else \
-            (self.ds_out.text() or self.pm.next_dataset_dir("dataset"))
+        # 就地打包当前活动数据集：images/labels/classes 已在该目录，
+        # data_factory 在目录内产出 train/val 划分 + data.yaml，形成完整自包含数据集
+        if not self.pm.current or not os.path.isdir(self.pm.current):
+            QMessageBox.information(self, "提示", "请先点右上「创建数据集」")
+            return
+        out = self.pm.current
         self.ds_out.setText(out)
         if not self._ensure_classes_file():
             return
         args = ["--images", self.ds_imgdir.text() or self.pm.images_dir(),
                 "--classes", self.ds_cls.text() or self.pm.classes_path(),
-                "--out", out, "--val", str(self.ds_val.value())]
-        if self.pm.current:
-            args += ["--labels", self.pm.labels_dir()]
+                "--out", out, "--val", str(self.ds_val.value()),
+                "--labels", self.pm.labels_dir()]
         self._run_async("data_factory.py", args, self.aa_log,
                         on_done=lambda: self.refresh_project_header())
 
@@ -2280,81 +2679,105 @@ class MainWindow(QMainWindow):
     # ============================================================
     def _page_train(self):
         page = QWidget()
-        split = QSplitter(Qt.Orientation.Vertical)
-        lay = QVBoxLayout(page)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.addWidget(split)
+        hlay = QHBoxLayout(page)
+        hlay.setContentsMargins(0, 0, 0, 0)
+        hlay.setSpacing(8)
 
-        top = QWidget()
-        tl = QVBoxLayout(top)
-        tl.setContentsMargins(0, 0, 0, 0)
+        # ---- 左侧：参数配置（固定宽度，可滚动，QForm 标签右对齐）----
+        left = QWidget()
+        ll = QVBoxLayout(left)
+        ll.setContentsMargins(0, 0, 0, 0)
+        ll.setSpacing(8)
+
         card_tr = _card("模型训练")
-        gl = QGridLayout()
-        card_tr.lay.addLayout(gl)
-        gl.setVerticalSpacing(6)
-        gl.addWidget(QLabel("数据集 data.yaml:"), 0, 0)
-        r = QHBoxLayout()
+        form = QFormLayout()
+        card_tr.lay.addLayout(form)
+        form.setHorizontalSpacing(8); form.setVerticalSpacing(10)
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        form.setFormAlignment(Qt.AlignmentFlag.AlignTop)
+
+        # 数据集
         self.tr_data = QLineEdit()
+        self.tr_data.setMaximumWidth(230)   # 限宽：路径不再拉长，「浏览」始终可见
+        r = QHBoxLayout(); r.setSpacing(6)
         bb = _btn("浏览…")
         bb.clicked.connect(lambda: self._pick_file_into(self.tr_data, "数据集 (*.yaml *.yml)"))
-        r.addWidget(self.tr_data, 1)
-        r.addWidget(bb)
-        gl.addLayout(r, 0, 1, 1, 5)
-        gl.addWidget(QLabel("基础权重:"), 1, 0)
-        r = QHBoxLayout()
+        r.addWidget(self.tr_data, 1); r.addWidget(bb)
+        r.addStretch(1)
+        form.addRow("训练数据:", r)
+
+        # 基础权重
         self.tr_weights = QComboBox()
         self._fill_models(self.tr_weights)
         self.tr_weights.setCurrentText("yolo26n.pt")
+        self.tr_weights.setMaximumWidth(230)
+        r = QHBoxLayout(); r.setSpacing(6)
         bb = _btn("浏览…")
         bb.clicked.connect(lambda: self._pick_model(self.tr_weights))
-        r.addWidget(self.tr_weights, 1)
-        r.addWidget(bb)
-        gl.addLayout(r, 1, 1, 1, 5)
-        gl.addWidget(QLabel("训练轮数(epochs):"), 2, 0)
-        self.tr_ep = QSpinBox(); self.tr_ep.setRange(1, 1000); self.tr_ep.setValue(50)
-        gl.addWidget(self.tr_ep, 2, 1)
-        gl.addWidget(QLabel("批量大小(batch):"), 2, 2)
-        self.tr_batch = QSpinBox(); self.tr_batch.setRange(1, 128); self.tr_batch.setValue(8)
-        gl.addWidget(self.tr_batch, 2, 3)
-        gl.addWidget(QLabel("图像尺寸(imgsz):"), 2, 4)
-        self.tr_imgsz = QComboBox()
-        self.tr_imgsz.addItems(["640", "416", "512", "320", "1280"])
-        self.tr_imgsz.setCurrentText("640")
-        gl.addWidget(self.tr_imgsz, 2, 5)
-        gl.addWidget(QLabel("计算设备(device):"), 3, 0)
-        self.tr_dev = QComboBox()
-        self.tr_dev.addItems(["自动检测", "cpu", "cuda:0", "cuda:1"])
-        self.tr_dev.setCurrentText("自动检测")
-        gl.addWidget(self.tr_dev, 3, 1)
-        self.ck_resume = QCheckBox("续训（自动续上次）")
-        gl.addWidget(self.ck_resume, 3, 2, 1, 2)
-        btrain = _btn("开始训练", primary=True)
-        gl.addWidget(btrain, 3, 4, 1, 2)
-        gl.addWidget(QLabel("训练后自动导出:"), 4, 0)
-        self.tr_export = QComboBox()
-        self.tr_export.addItems(["不导出", "ncnn", "onnx"])
-        self.tr_export.setCurrentText("ncnn")
-        gl.addWidget(self.tr_export, 4, 1)
-        gl.addWidget(QLabel("（导出尺寸沿用上方 imgsz，产物含原模型与导出文件夹）"), 4, 2, 1, 3)
-        tip = QLabel("提示：data.yaml 可自由选择；未勾选续训时用所选基础权重训练；勾选续训则自动续上次训练。离线不联网。")
-        tip.setWordWrap(True)
-        tip.setObjectName("hint")
-        gl.addWidget(tip, 5, 0, 1, 6)
-        tl.addWidget(card_tr)
-        tl.addStretch(1)
+        r.addWidget(self.tr_weights, 1); r.addWidget(bb)
+        r.addStretch(1)
+        form.addRow("基础权重:", r)
 
-        self.tr_log = QTextEdit()
-        self.tr_log.setReadOnly(True)
-        split.addWidget(top)
-        split.addWidget(self.tr_log)
-        split.setStretchFactor(0, 0)
-        split.setStretchFactor(1, 1)
-        split.setSizes([320, 400])
+        # 超参数：每行一个（QForm 自动对齐，不再横向堆砌）
+        p_ep = QSpinBox(); p_ep.setRange(1, 1000); p_ep.setValue(50)
+        form.addRow("训练轮数:", p_ep)
+        p_batch = QSpinBox(); p_batch.setRange(1, 128); p_batch.setValue(8)
+        form.addRow("批量大小:", p_batch)
+        p_imgsz = QComboBox(); p_imgsz.addItems(["640", "416", "512", "320", "1280"]); p_imgsz.setCurrentText("640")
+        form.addRow("图像尺寸:", p_imgsz)
+        p_dev = QComboBox(); p_dev.addItems(["自动检测", "cpu", "cuda:0", "cuda:1"]); p_dev.setCurrentText("自动检测")
+        form.addRow("计算设备:", p_dev)
+        p_wk = QSpinBox(); p_wk.setRange(0, 64); p_wk.setValue(0)
+        p_wk.setToolTip("数据加载线程数；Windows 下 0 最稳，多核 CPU 可调到 4~8 提速")
+        form.addRow("线程数:", p_wk)
+        self.tr_ep, self.tr_batch = p_ep, p_batch
+        self.tr_imgsz, self.tr_dev, self.tr_workers = p_imgsz, p_dev, p_wk
+
+        # 训练后导出 + 续训
+        self.tr_export = QComboBox()
+        self.tr_export.addItems(["不导出", "ncnn", "onnx"]); self.tr_export.setCurrentText("ncnn")
+        form.addRow("训练后导出:", self.tr_export)
+        self.ck_resume = QCheckBox("续训（自动续上次）")
+        form.addRow("", self.ck_resume)
+
+        # 操作按钮
+        self.btn_tr_run = _btn("开始训练", primary=True)
+        self.btn_tr_run.clicked.connect(self._tr_run)
+        self.btn_tr_stop = _btn("停止训练", danger=True)
+        self.btn_tr_stop.setEnabled(False)
+        self.btn_tr_stop.setToolTip("点击后不会立即打断：将在当前轮次跑完后自动停止并保存模型")
+        self.btn_tr_stop.clicked.connect(self._tr_stop)
+        brow = QHBoxLayout(); brow.setSpacing(8)
+        brow.addWidget(self.btn_tr_run)
+        brow.addWidget(self.btn_tr_stop)
+        brow.addStretch(1)
+        form.addRow(brow)
+
+        tip = QLabel("提示：自动使用当前数据集的 data.yaml；未勾选续训用所选基础权重训练，勾选则自动续上次训练"
+                     "（产物在 workspace/models/Train_NNN）。全离线不联网。")
+        tip.setWordWrap(True); tip.setObjectName("hint")
+        form.addRow(tip)
+
+        ll.addWidget(card_tr)
+        ll.addStretch(1)
+        left_sc = _wrap_scroll(left, min_w=320)
+
         if self.pm.current:
-            latest = self.pm.latest_dataset()
+            latest = self._current_data_yaml()
             if latest:
                 self.tr_data.setText(latest)
-        btrain.clicked.connect(self._tr_run)
+
+        # ---- 右侧：日志（自适应伸展占满剩余）----
+        self.tr_log = QTextEdit()
+        self.tr_log.setReadOnly(True)
+
+        split = QSplitter(Qt.Orientation.Horizontal)
+        split.addWidget(left_sc)
+        split.addWidget(self.tr_log)
+        split.setStretchFactor(0, 0)   # 左配置固定宽度
+        split.setStretchFactor(1, 1)   # 右日志伸展
+        split.setSizes([360, 720])
+        hlay.addWidget(split, 1)
         return page
 
     def _fill_models(self, combo):
@@ -2434,15 +2857,28 @@ class MainWindow(QMainWindow):
         return "auto" if t == "自动检测" else t
 
     def _tr_run(self):
-        if not os.path.isfile(self.tr_data.text()):
-            QMessageBox.information(self, "提示", "数据集 data.yaml 不存在，请先「标注」页生成数据集")
+        # 自动采用/就地生成为当前数据集的 data.yaml；未就绪则提示
+        data = self._ensure_current_data_yaml(silent=True)
+        if not data:
+            QMessageBox.information(
+                self, "提示",
+                "当前数据集未就绪：请先「创建数据集」→ 采集/导入图片 → 添加类别并标注（或自动标注），再开始训练。")
             return
+        self.tr_data.setText(data)
         # 训练产物生成在工作区 models/<Train>_NNN，自动递增
         out = self.pm.next_train_dir()
-        args = ["--data", self.tr_data.text(), "--out", out,
+        stopfile = os.path.join(base.TOOL_DIR, "train_stop.sentinel")
+        try:
+            if os.path.isfile(stopfile):
+                os.remove(stopfile)
+        except OSError:
+            pass
+        self._tr_stopfile = stopfile
+        args = ["--data", data, "--out", out,
                 "--epochs", str(self.tr_ep.value()), "--batch", str(self.tr_batch.value()),
                 "--imgsz", self.tr_imgsz.currentText(), "--device", self._dev_arg(),
-                "--name", "train"]
+                "--workers", str(self.tr_workers.value()),
+                "--name", "train", "--stopfile", stopfile]
         if self.ck_resume.isChecked():
             args += ["--resume", "auto"]
         else:
@@ -2465,7 +2901,35 @@ class MainWindow(QMainWindow):
                     return
             self._after_train_finish()
 
-        self._run_async("train_engine.py", args, self.tr_log, on_done=regen)
+        def on_exit(rc):
+            # 训练无论成功/失败/被停止，都复位训练按钮并清理停止信号
+            try:
+                if os.path.isfile(stopfile):
+                    os.remove(stopfile)
+            except OSError:
+                pass
+            self.btn_tr_stop.setEnabled(False)
+            self.btn_tr_run.setEnabled(True)
+
+        self.btn_tr_stop.setEnabled(True)
+        self.btn_tr_run.setEnabled(False)
+        self._run_async("train_engine.py", args, self.tr_log, on_done=regen, on_exit=on_exit)
+
+    def _tr_stop(self):
+        """请求优雅停止：仅写停止信号（train_engine 在当前轮结束后保存模型再退出）。"""
+        if not getattr(self, "btn_tr_run", None) or self.btn_tr_run.isEnabled():
+            return  # 未在训练
+        stopfile = getattr(self, "_tr_stopfile", "")
+        if not stopfile:
+            return
+        try:
+            with open(stopfile, "w", encoding="utf-8") as fh:
+                fh.write("stop")
+        except Exception as e:
+            QMessageBox.warning(self, "停止失败", "无法写入停止信号：%s" % e)
+            return
+        self.btn_tr_stop.setEnabled(False)  # 防重复点击
+        self._append_log(self.tr_log, "⏹ 已请求停止训练：将在当前轮次跑完后自动停止并保存 best.pt …")
 
     def _after_train_finish(self):
         self._refresh_all_models()
@@ -2514,151 +2978,134 @@ class MainWindow(QMainWindow):
     # ============================================================
     def _page_infer(self):
         page = QWidget()
-        split = QSplitter(Qt.Orientation.Vertical)
-        lay = QVBoxLayout(page)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.addWidget(split)
+        hlay = QHBoxLayout(page)
+        hlay.setContentsMargins(0, 0, 0, 0)
+        hlay.setSpacing(8)
 
-        top = QWidget()
-        tl = QVBoxLayout(top)
-        tl.setContentsMargins(0, 0, 0, 0)
-        tl.setSpacing(6)
+        def _form(card):
+            f = QFormLayout()
+            card.lay.addLayout(f)
+            f.setHorizontalSpacing(8); f.setVerticalSpacing(9)
+            f.setLabelAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            f.setFormAlignment(Qt.AlignmentFlag.AlignTop)
+            return f
 
-        # 两列并排：本地推理 | 真机识别（省高度，通常无需滚轮）
-        two = QHBoxLayout()
-        two.setSpacing(8)
+        # ---- 左侧：配置（三张卡纵向堆叠，固定宽度可滚动）----
+        left = QWidget()
+        ll = QVBoxLayout(left)
+        ll.setContentsMargins(0, 0, 0, 0)
+        ll.setSpacing(8)
 
-        # 左：本地推理
-        col_in = QWidget()
-        inl = QVBoxLayout(col_in); inl.setContentsMargins(0, 0, 0, 0); inl.setSpacing(6)
+        # 本地推理
         card_in = _card("本地推理")
-        gg = QGridLayout()
-        card_in.lay.addLayout(gg)
-        gg.setVerticalSpacing(6)
-        gg.addWidget(QLabel("模型:"), 0, 0)
-        r = QHBoxLayout()
-        self.in_model = QComboBox()
-        self._load_trained(self.in_model)
-        bb = _btn("浏览…")
-        bb.clicked.connect(lambda: self._pick_model(self.in_model))
-        r.addWidget(self.in_model, 1)
-        r.addWidget(bb)
-        gg.addLayout(r, 0, 1, 1, 4)
-        gg.addWidget(QLabel("源图/目录:"), 1, 0)
-        r = QHBoxLayout()
-        self.in_src = QLineEdit()
-        bb = _btn("浏览…")
-        bb.clicked.connect(self._pick_in_src)
-        r.addWidget(self.in_src, 1)
-        r.addWidget(bb)
-        gg.addLayout(r, 1, 1, 1, 4)
-        gg.addWidget(QLabel("conf:"), 2, 0)
-        self.in_conf = QDoubleSpinBox(); self.in_conf.setRange(0.05, 0.95); self.in_conf.setValue(0.25)
-        gg.addWidget(self.in_conf, 2, 1)
-        self.ck_in_open = QCheckBox("完成后打开结果")
-        self.ck_in_open.setChecked(True)
-        gg.addWidget(self.ck_in_open, 2, 2, 1, 3)
-        binfer = _btn("开始推理", primary=True)
-        gg.addWidget(binfer, 3, 0, 1, 5)
-        inl.addWidget(card_in)
-        inl.addStretch(1)
-        in_sc = _wrap_scroll(col_in, min_w=360)
-        two.addWidget(in_sc, 1)
+        f = _form(card_in)
+        self.in_model = QComboBox(); self._load_trained(self.in_model)
+        self.in_model.setMaximumWidth(230)
+        r = QHBoxLayout(); r.setSpacing(6)
+        bb = _btn("浏览…"); bb.clicked.connect(lambda: self._pick_model(self.in_model))
+        r.addWidget(self.in_model, 1); r.addWidget(bb)
+        r.addStretch(1)
+        f.addRow("模型:", r)
 
-        # 右：真机识别（单次/实时统一走「窗口截图→本机推断→电脑绘制」，投屏在采集页）
-        col_adb = QWidget()
-        adbl = QVBoxLayout(col_adb); adbl.setContentsMargins(0, 0, 0, 0); adbl.setSpacing(6)
+        self.in_src = QLineEdit()
+        self.in_src.setMaximumWidth(230)
+        r = QHBoxLayout(); r.setSpacing(6)
+        bb = _btn("浏览…"); bb.clicked.connect(self._pick_in_src)
+        r.addWidget(self.in_src, 1); r.addWidget(bb)
+        r.addStretch(1)
+        f.addRow("源图/目录:", r)
+
+        self.in_conf = QDoubleSpinBox(); self.in_conf.setRange(0.05, 0.95); self.in_conf.setValue(0.25)
+        self.in_conf.setPrefix("conf "); self.in_conf.setMinimumWidth(96)
+        self.ck_in_open = QCheckBox("完成后打开结果"); self.ck_in_open.setChecked(True)
+        row = QHBoxLayout(); row.setSpacing(14)
+        row.addWidget(self.in_conf); row.addWidget(self.ck_in_open); row.addStretch(1)
+        f.addRow("", row)
+
+        binfer = _btn("开始推理", primary=True); binfer.setMinimumHeight(32)
+        binfer_row = QHBoxLayout(); binfer_row.addWidget(binfer); binfer_row.addStretch(1)
+        card_in.lay.addLayout(binfer_row)   # 占满卡片整行左对齐，不被标签列裁剪
+        ll.addWidget(card_in)
+
+        # 真机识别
         card_adb = _card("真机识别 (adb)")
-        ag = QGridLayout()
-        card_adb.lay.addLayout(ag)
-        ag.setVerticalSpacing(6)
-        ag.addWidget(QLabel("设备:"), 0, 0)
-        r = QHBoxLayout()
-        self.adb_dev = QComboBox()
-        self.adb_dev.addItem("请刷新")
-        bb = _btn("刷新")
-        bb.clicked.connect(self._adb_refresh)
-        r.addWidget(self.adb_dev, 1)
-        r.addWidget(bb)
-        ag.addLayout(r, 0, 1, 1, 4)
-        ag.addWidget(QLabel("模型:"), 1, 0)
-        r = QHBoxLayout()
-        self.adb_model = QComboBox()
-        self._load_trained(self.adb_model)
-        bb = _btn("浏览…")
-        bb.clicked.connect(lambda: self._pick_model(self.adb_model))
-        r.addWidget(self.adb_model, 1)
-        r.addWidget(bb)
-        ag.addLayout(r, 1, 1, 1, 4)
-        ag.addWidget(QLabel("conf:"), 2, 0)
+        fa = _form(card_adb)
+        self.adb_dev = QComboBox(); self.adb_dev.addItem("请刷新")
+        self.adb_dev.setMaximumWidth(230)
+        r = QHBoxLayout(); r.setSpacing(6)
+        bb = _btn("刷新"); bb.clicked.connect(self._adb_refresh)
+        r.addWidget(self.adb_dev, 1); r.addWidget(bb)
+        r.addStretch(1)
+        fa.addRow("设备:", r)
+
+        self.adb_model = QComboBox(); self._load_trained(self.adb_model)
+        self.adb_model.setMaximumWidth(230)
+        r = QHBoxLayout(); r.setSpacing(6)
+        bb = _btn("浏览…"); bb.clicked.connect(lambda: self._pick_model(self.adb_model))
+        r.addWidget(self.adb_model, 1); r.addWidget(bb)
+        r.addStretch(1)
+        fa.addRow("模型:", r)
+
         self.adb_conf = QDoubleSpinBox(); self.adb_conf.setRange(0.05, 0.95); self.adb_conf.setValue(0.25)
-        ag.addWidget(self.adb_conf, 2, 1)
+        self.adb_conf.setPrefix("conf "); self.adb_conf.setMinimumWidth(96)
         self.ck_adb_back = QCheckBox("结果推回手机")
-        ag.addWidget(self.ck_adb_back, 2, 2, 1, 3)
-        ag.addWidget(QLabel("检测窗口:"), 3, 0)
-        r = QHBoxLayout()
-        self.adb_win_title = QLineEdit()
-        self.adb_win_title.setReadOnly(True)
+        row = QHBoxLayout(); row.setSpacing(14)
+        row.addWidget(self.adb_conf); row.addWidget(self.ck_adb_back); row.addStretch(1)
+        fa.addRow("", row)
+
+        self.adb_win_title = QLineEdit(); self.adb_win_title.setReadOnly(True)
+        self.adb_win_title.setMaximumWidth(230)
         self.adb_win_title.setPlaceholderText("未选择（叠加目标窗口，投屏在「截图采集」页）")
-        self.ck_adb_over = _btn("选择窗口")
-        self.ck_adb_over.clicked.connect(self._adb_pick_window)
-        r.addWidget(self.adb_win_title, 1)
-        r.addWidget(self.ck_adb_over)
-        ag.addLayout(r, 3, 1, 1, 4)
-        brow = QHBoxLayout()
+        r = QHBoxLayout(); r.setSpacing(6)
+        self.btn_adb_pick = _btn("选择窗口")
+        self.btn_adb_pick.clicked.connect(self._adb_pick_window)
+        r.addWidget(self.adb_win_title, 1); r.addWidget(self.btn_adb_pick)
+        r.addStretch(1)
+        fa.addRow("检测窗口:", r)
+
+        brow = QHBoxLayout(); brow.setSpacing(8)
         b1 = _btn("单次识别", primary=True); b1.clicked.connect(lambda: self._adb_run(1))
         b2 = _btn("实时检测", primary=True); b2.clicked.connect(self._adb_overlay_start)
         b3 = _btn("停止", danger=True); b3.clicked.connect(self._adb_stop)
         brow.addWidget(b1); brow.addWidget(b2); brow.addWidget(b3)
         brow.addStretch(1)
-        ag.addLayout(brow, 4, 0, 1, 5)
-        adbl.addWidget(card_adb)
-        adbl.addStretch(1)
-        adb_sc = _wrap_scroll(col_adb, min_w=360)
-        two.addWidget(adb_sc, 1)
-        tl.addLayout(two)
+        card_adb.lay.addLayout(brow)   # 占满卡片整行左对齐，不被标签列裁剪
+        ll.addWidget(card_adb)
 
-        # 导出（全宽）
+        # 模型导出
         card_ex = _card("模型导出")
-        eg = QGridLayout()
-        card_ex.lay.addLayout(eg)
-        eg.setVerticalSpacing(6)
-        eg.addWidget(QLabel("源模型:"), 0, 0)
-        r = QHBoxLayout()
+        exl = QHBoxLayout(); exl.setSpacing(6)
+        card_ex.lay.addLayout(exl)
         self.ex_src = QLineEdit()
-        bb = _btn("浏览…")
-        bb.clicked.connect(lambda: self._pick_file_into(self.ex_src, "模型 (*.pt *.onnx)"))
-        r.addWidget(self.ex_src, 1)
-        r.addWidget(bb)
-        eg.addLayout(r, 0, 1, 1, 4)
-        eg.addWidget(QLabel("目标:"), 1, 0)
+        self.ex_src.setMaximumWidth(230)
+        r = QHBoxLayout(); r.setSpacing(6)
+        bb = _btn("浏览…"); bb.clicked.connect(lambda: self._pick_file_into(self.ex_src, "模型 (*.pt *.onnx)"))
+        r.addWidget(self.ex_src, 1); r.addWidget(bb)
+        exl.addWidget(QLabel("源模型:")); exl.addLayout(r, 3)
         self.ex_target = QComboBox(); self.ex_target.addItems(["ncnn", "onnx"])
-        eg.addWidget(self.ex_target, 1, 1)
-        eg.addWidget(QLabel("imgsz:"), 1, 2)
-        self.ex_shape = QLineEdit("640")
-        eg.addWidget(self.ex_shape, 1, 3)
-        self.ck_open = QCheckBox("完成后打开")
-        self.ck_open.setChecked(True)
-        eg.addWidget(self.ck_open, 2, 4)
-        bex = _btn("开始导出", primary=True)
-        eg.addWidget(bex, 3, 0, 1, 5)
+        exl.addSpacing(6); exl.addWidget(QLabel("目标:")); exl.addWidget(self.ex_target)
+        self.ex_shape = QLineEdit("640"); self.ex_shape.setMaximumWidth(56)
+        exl.addSpacing(6); exl.addWidget(QLabel("imgsz:")); exl.addWidget(self.ex_shape)
+        self.ck_open = QCheckBox("完成后打开"); self.ck_open.setChecked(True)
+        exl.addSpacing(6); exl.addWidget(self.ck_open)
+        bex = _btn("开始导出", primary=True); bex.clicked.connect(self._ex_run)
+        exl.addSpacing(6); exl.addWidget(bex)
+        ll.addWidget(card_ex)
 
-        # 导出卡自适应拼接在「本地推理/真机识别」两列卡片末尾，随窗口伸缩；放不下时随滚动区滚动
-        tl.addLayout(two)
-        tl.addWidget(card_ex)
-        tl.addStretch(1)
-        top_sc = _wrap_scroll(top, min_w=760)
+        ll.addStretch(1)
+        left_sc = _wrap_scroll(left, min_w=340)
 
+        # ---- 右侧：日志（自适应伸展占满剩余）----
         self.in_log = QTextEdit()
         self.in_log.setReadOnly(True)
-        split.addWidget(top_sc)
-        split.addWidget(self.in_log)
-        split.setStretchFactor(0, 1)
-        split.setStretchFactor(1, 0)
-        split.setSizes([600, 160])
 
-        binfer.clicked.connect(self._infer_run)
-        bex.clicked.connect(self._ex_run)
+        split = QSplitter(Qt.Orientation.Horizontal)
+        split.addWidget(left_sc)
+        split.addWidget(self.in_log)
+        split.setStretchFactor(0, 0)   # 左配置固定宽度
+        split.setStretchFactor(1, 1)   # 右日志伸展
+        split.setSizes([380, 700])
+        hlay.addWidget(split, 1)
         return page
 
     def _pick_in_src(self):
@@ -2788,6 +3235,11 @@ class MainWindow(QMainWindow):
     def _adb_pick_window(self):
         dlg = window_overlay.WindowPicker(self)
         if dlg.exec():
+            if window_overlay.owns_window(dlg.hwnd):
+                QMessageBox.warning(self, "提示",
+                                    "不能采集本工具自身的窗口（Qt6 GPU 渲染，采集会闪退）。\n"
+                                    "请选择其它窗口，例如投屏/scrcpy 镜像窗口、模拟器或记事本。")
+                return
             self._adb_win_hwnd = dlg.hwnd
             self.adb_win_title.setText("已选：%s" % dlg.title)
             self._append_log(self.in_log, "[窗口] 已选定「%s」作为实时检测叠加目标。" % dlg.title)
@@ -2877,6 +3329,8 @@ def main():
         pass
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
+    # 关闭窗口只藏托盘，进程常驻（避免误关中断训练）；退出走托盘菜单显式调用
+    app.setQuitOnLastWindowClosed(False)
     win = MainWindow()
     win.show()
     sys.exit(app.exec())

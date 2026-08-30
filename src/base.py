@@ -67,6 +67,11 @@ WORKSPACE_LABELS = os.path.join(WORKSPACE, "labels")
 WORKSPACE_DATASETS = os.path.join(WORKSPACE, "datasets")
 WORKSPACE_MODELS = os.path.join(WORKSPACE, "models")
 
+# Ultralytics 持久配置目录（settings.json / 字体缓存）：
+# 不要用每次训练的 out/.config（Train_NNN 每次新建 → 重复下载字体+重建 settings）。
+# 固定复用同一目录，保证训练/推理全离线、零联网。
+ULTRA_CONFIG_DIR = os.path.join(WORKSPACE, ".ultralytics_config")
+
 # ---- 基础模型 / SAM2 权重（已内置到本工具 assets） ----
 MODEL_DIRS = [os.path.join(ASSETS_DIR, "models")]
 _NCNN_SAM = os.path.join(ASSETS_DIR, "SAM2_weights")
@@ -387,9 +392,9 @@ def _write_default(path):
     if name == "projects.json":
         content = []
     elif name == "labels.json":
-        content = [{"id": 0, "class": "×"}]
+        content = []
     elif name == "labels_colors.json":
-        content = {"×": "#e62929"}
+        content = {}
     else:
         content = {}
     with open(path, "w", encoding="utf-8") as fh:

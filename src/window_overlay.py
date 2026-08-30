@@ -30,6 +30,55 @@ user32 = windll.user32
 gdi32 = windll.gdi32
 WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
+# ----- 64 位句柄防截断 -----
+# windll 默认把返回值当 32 位 c_int：HDC/HBITMAP/HGDIOBJ 都是 64 位指针，
+# 不设 restype 会被截断成无效句柄，传给 GDI 直接触发原生崩溃（闪退且 crash.log 无记录）。
+# 这里把截屏用到的调用全部显式声明参数与返回类型。
+HGDIOBJ = ctypes.c_void_p
+user32.GetWindowDC.restype = wintypes.HDC
+user32.GetWindowDC.argtypes = [wintypes.HWND]
+user32.ReleaseDC.restype = ctypes.c_int
+user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+user32.PrintWindow.restype = wintypes.BOOL
+user32.PrintWindow.argtypes = [wintypes.HWND, wintypes.HDC, ctypes.c_uint]
+gdi32.CreateCompatibleDC.restype = wintypes.HDC
+gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+gdi32.CreateCompatibleBitmap.restype = wintypes.HBITMAP
+gdi32.CreateCompatibleBitmap.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int]
+gdi32.SelectObject.restype = HGDIOBJ
+gdi32.SelectObject.argtypes = [wintypes.HDC, HGDIOBJ]
+gdi32.DeleteObject.restype = wintypes.BOOL
+gdi32.DeleteObject.argtypes = [HGDIOBJ]
+gdi32.DeleteDC.restype = wintypes.BOOL
+gdi32.DeleteDC.argtypes = [wintypes.HDC]
+gdi32.GetDIBits.restype = ctypes.c_int
+gdi32.GetDIBits.argtypes = [wintypes.HDC, wintypes.HBITMAP,
+                            ctypes.c_uint, ctypes.c_uint, ctypes.c_void_p,
+                            ctypes.c_void_p, ctypes.c_uint]
+# 屏幕 DC 抓取（PrintWindow 对 GPU 硬渲染窗口可能返回全黑，回退从整屏 BitBlt）
+user32.GetDC.restype = wintypes.HDC
+user32.GetDC.argtypes = [wintypes.HWND]
+gdi32.BitBlt.restype = wintypes.BOOL
+gdi32.BitBlt.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                         wintypes.HDC, ctypes.c_int, ctypes.c_int, wintypes.DWORD]
+# 进程归属判定（用于跳过"本工具自身窗口"的采集）
+# 注意：GetWindowThreadProcessId 需两个参数(HWND, 输出PID指针)，返回线程ID而非PID；
+# 单参数/拿返回值当PID 都会写栈上垃圾地址引发原生崩溃。
+user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+kernel32 = windll.kernel32
+kernel32.GetCurrentProcessId.restype = wintypes.DWORD
+
+
+def owns_window(hwnd):
+    """该 hwnd 是否属于当前进程（本工具自身或其子窗口）。"""
+    try:
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(wintypes.HWND(hwnd), ctypes.byref(pid))
+        return pid.value == kernel32.GetCurrentProcessId()
+    except Exception:
+        return False
+
 
 class RECT(ctypes.Structure):
     _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
@@ -85,40 +134,109 @@ def window_rect(hwnd):
     return r.left, r.top, r.right - r.left, r.bottom - r.top
 
 
+def _read_dib(hdc, hbmp, w, h):
+    """把 GDI 位图读成 32bpp QImage。返回 (原始buf, QImage)；失败返回 None。"""
+    bmi = BITMAPINFOHEADER()
+    bmi.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+    bmi.biWidth = w
+    bmi.biHeight = -h
+    bmi.biPlanes = 1
+    bmi.biBitCount = 32
+    bmi.biCompression = 0
+    stride = w * 4
+    if stride * h <= 0:
+        return None
+    buf = ctypes.create_string_buffer(stride * h)
+    if not gdi32.GetDIBits(hdc, hbmp, 0, h, buf, ctypes.byref(bmi), 0):
+        return None
+    # DIB 32bpp 字节序 [B][G][R][A]，与 Qt Format_RGB32(0xffRRGGBB, 忽略A)一一相符。
+    qimg = QImage(memoryview(buf), w, h, stride, QImage.Format.Format_RGB32).copy()
+    return buf, qimg
+
+
+def _is_black(buf):
+    """PrintWindow 对 GPU 硬渲染窗口可能返回全 0 黑图；采样判定需回退到屏幕 BitBlt。"""
+    n = len(buf)
+    if n == 0:
+        return True
+    step = max(1, n // 1024)
+    for i in range(0, n, step):
+        if buf[i] != 0:
+            return False
+    return True
+
+
+def _capture_bitblt(x, y, w, h):
+    """从整屏 DC 按窗口屏幕矩形 BitBlt(SRCCOPY)。PrintWindow 黑图时的兜底（需窗口可见）。"""
+    sdc = user32.GetDC(None)
+    if not sdc:
+        return None
+    hmemDC = gdi32.CreateCompatibleDC(sdc)
+    hbmp = gdi32.CreateCompatibleBitmap(sdc, w, h)
+    old = None
+    try:
+        if not hmemDC or not hbmp:
+            return None
+        old = gdi32.SelectObject(hmemDC, hbmp)
+        if not gdi32.BitBlt(hmemDC, 0, 0, w, h, sdc, x, y, 0x00CC0020):  # SRCCOPY
+            return None
+        gdi32.GdiFlush()
+        res = _read_dib(hmemDC, hbmp, w, h)
+        return res[1] if res else None
+    finally:
+        if old:
+            gdi32.SelectObject(hmemDC, old)
+        if hbmp:
+            gdi32.DeleteObject(hbmp)
+        if hmemDC:
+            gdi32.DeleteDC(hmemDC)
+        user32.ReleaseDC(None, sdc)
+
+
 def capture_window(hwnd):
-    """PrintWindow 抓取窗口(被遮挡也生效)。返回 (QImage, (x,y,w,h)屏幕坐标)；失败返回 (None,None)。"""
+    """抓取指定窗口。PrintWindow 优先（被遮挡也生效）；对 GPU 硬渲染窗口返回全黑时
+    回退到从整屏 BitBlt（此时要求窗口在屏幕上可见）。返回 (QImage, (x,y,w,h) 屏幕坐标)。"""
+    # 本工具自身窗口由 Qt6 GPU(RHI/D3D11) 合成渲染，PrintWindow 会与原 D3D 设备冲突
+    # 导致原生崩溃（闪退）。防御性直接跳过，返回失败即可。
+    if owns_window(hwnd):
+        return None, None
     x, y, w, h = window_rect(hwnd)
     if w <= 0 or h <= 0 or w > 8192 or h > 8192:
         return None, None
     hw = wintypes.HWND(hwnd)
     hwndDC = user32.GetWindowDC(hw)
+    if not hwndDC:
+        return None, None
     hmemDC = gdi32.CreateCompatibleDC(hwndDC)
     hbmp = gdi32.CreateCompatibleBitmap(hwndDC, w, h)
+    if not hmemDC or not hbmp:
+        if hbmp:
+            gdi32.DeleteObject(hbmp)
+        if hmemDC:
+            gdi32.DeleteDC(hmemDC)
+        user32.ReleaseDC(hw, hwndDC)
+        return None, None
     old = gdi32.SelectObject(hmemDC, hbmp)
+    qimg = None
     try:
         if not user32.PrintWindow(hw, hmemDC, 2):
             user32.PrintWindow(hw, hmemDC, 0)
         gdi32.GdiFlush()
-        bmi = BITMAPINFOHEADER()
-        bmi.biSize = ctypes.sizeof(BITMAPINFOHEADER)
-        bmi.biWidth = w
-        bmi.biHeight = -h
-        bmi.biPlanes = 1
-        bmi.biBitCount = 32
-        bmi.biCompression = 0
-        stride = w * 4
-        buf = ctypes.create_string_buffer(stride * h)
-        if not gdi32.GetDIBits(hmemDC, hbmp, 0, h, buf, ctypes.byref(bmi), 0):
-            return None, None
-        # DIB 32bpp 字节序为 [B][G][R][A]，与 Qt Format_RGB32(0xffRRGGBB,
-        # 忽略A字节、视为不透明)一一相符；本 PySide6 无 Format_BGRA8888。
-        qimg = QImage(memoryview(buf), w, h, stride, QImage.Format.Format_RGB32).copy()
-        return qimg, (x, y, w, h)
+        res = _read_dib(hmemDC, hbmp, w, h)
+        if res:
+            buf, qimg = res
+            if _is_black(buf):
+                qimg = None  # 全黑 → 走屏幕 BitBlt 兜底
     finally:
         gdi32.SelectObject(hmemDC, old)
         gdi32.DeleteObject(hbmp)
         gdi32.DeleteDC(hmemDC)
         user32.ReleaseDC(hw, hwndDC)
+    if qimg is None:
+        qimg = _capture_bitblt(x, y, w, h)
+    if qimg is None:
+        return None, None
+    return qimg, (x, y, w, h)
 
 
 # ---------------- 悬浮窗 ----------------
