@@ -39,6 +39,8 @@ import glob
 import os
 import sys
 
+import base  # noqa: E402  （与 infer/convert/train 引擎一致，顶层导入；子进程 sys.path[0]=src）
+
 
 def log(msg):
     print(msg, flush=True)
@@ -142,7 +144,7 @@ def _run_fast(a, imgs, cls):
     for idx, img in enumerate(imgs, 1):
         r = det.predict(img, conf=a.conf, iou=a.iou, imgsz=a.imgsz,
                         max_det=a.max_det, classes=cls, device=a.device)[0]
-        base = os.path.splitext(os.path.basename(img))[0]
+        stem = os.path.splitext(os.path.basename(img))[0]
         lines = []
         for box, cid in zip(r.boxes.xyxy, r.boxes.cls):
             x1, y1, x2, y2 = (float(t) for t in box.tolist())
@@ -161,7 +163,7 @@ def _run_fast(a, imgs, cls):
                 lines.append("%d %s" % (int(cid), pts))
             else:
                 lines.append("%d %.6f %.6f %.6f %.6f" % (int(cid), cx, cy, bw, bh))
-        _write_txt(os.path.join(a.out, base + ".txt"), lines)
+        _write_txt(os.path.join(a.out, stem + ".txt"), lines)
         if lines:
             n += 1
         if idx % 20 == 0 or idx == len(imgs):
@@ -191,7 +193,6 @@ def _run_seg(a, imgs, cls):
     if sam_ckpt.lower() == "auto":
         builtin = ""
         try:
-            import base
             builtin = base.find_sam2_weight()
         except Exception:
             pass
@@ -225,9 +226,9 @@ def _run_seg(a, imgs, cls):
         except Exception as e:
             log("[警告] %s 标注失败: %s" % (os.path.basename(img), e))
             res = None
-        base = os.path.splitext(os.path.basename(img))[0]
+        stem = os.path.splitext(os.path.basename(img))[0]
         if res:
-            _write_txt(os.path.join(a.out, base + ".txt"), res)
+            _write_txt(os.path.join(a.out, stem + ".txt"), res)
             n += 1
         if idx % 5 == 0 or idx == len(imgs):
             log("[进度] %d/%d 张，已标注 %d 张" % (idx, len(imgs), n))
