@@ -1,14 +1,4 @@
-﻿                    GNU AFFERO GENERAL PUBLIC LICENSE
-                       Version 3, 19 November 2007
-
-YOLO 一体化工具（yolo-tool）
-本工具自身代码（src/ 下全部 .py）按 GNU Affero General Public License v3.0 授权。
-使用、修改、再分发本工具代码或基于其生成的作品，必须遵循 AGPL-3.0（要求衍生作品
-同样以 AGPL-3.0 开源）。完整许可文本如下。
-
-此外，本工具【内置】分发 ultralytics 及其 YOLO 预训练权重，它们同为 AGPL-3.0
-组件，合并分发后整体作品按 AGPL-3.0 授权（详见 licenses/THIRD-PARTY-LICENSES.txt）。
-                    GNU AFFERO GENERAL PUBLIC LICENSE
+GNU AFFERO GENERAL PUBLIC LICENSE
                        Version 3, 19 November 2007
 
  Copyright (C) 2007 Free Software Foundation, Inc. <https://fsf.org/>
