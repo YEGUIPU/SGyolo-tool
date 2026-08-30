@@ -24,7 +24,7 @@ import sys
 import threading
 
 from PySide6.QtCore import Qt, QThread, QRect, QPoint, QTimer, Signal
-from PySide6.QtGui import QFont, QColor, QPainter, QPixmap, QImage, QPen, QKeySequence, QShortcut, QCursor
+from PySide6.QtGui import QFont, QColor, QPainter, QPixmap, QImage, QPen, QKeySequence, QShortcut, QCursor, QIcon
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
     QLabel, QPushButton, QLineEdit, QCheckBox, QListWidget, QListWidgetItem,
@@ -583,6 +583,9 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("YOLO 一体化工具 —— 采集·标注·训练·推理")
+        app_icon = QIcon(str(base.ASSETS_DIR / "logo" / "logo.png"))
+        QApplication.setWindowIcon(app_icon)
+        self.setWindowIcon(app_icon)
         self.resize(1280, 820)
         self.setMinimumSize(940, 600)
         self.pm = ProjectManager()
@@ -775,6 +778,13 @@ class MainWindow(QMainWindow):
         intro.setWordWrap(True)
         intro.setStyleSheet("font-size:13px;color:%s;" % TEXT)
         lay.addWidget(intro)
+
+        disclaimer = QLabel(
+            "声明：本工具及 “SGyolo” 品牌与 Ultralytics 及其 YOLO 商标无任何隶属、赞助或授权关系。"
+            "本工具使用的 ultralytics 代码与 YOLO 预训练权重均按其官方 AGPL-3.0 许可使用。")
+        disclaimer.setWordWrap(True)
+        disclaimer.setStyleSheet("font-size:11px;color:%s;margin-top:2px;" % MUTED)
+        lay.addWidget(disclaimer)
 
         sep = QFrame()
         sep.setFrameShape(QFrame.Shape.HLine)

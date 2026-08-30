@@ -50,6 +50,7 @@ exe = EXE(
     [],
     exclude_binaries=True,
     name="YOLO一体化工具",
+    icon="assets/logo/logo.ico",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

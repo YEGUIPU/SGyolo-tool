@@ -1,5 +1,5 @@
-﻿YOLO 一体化工具（yolo-tool）
-============================
+﻿YOLO 一体化工具（SGyolo-tool）
+==============================
 一站式 YOLO 训练工具：截图采集 → 手动/自动标注 → 生成数据集 → 训练 → 推理/导出。
 绿色免安装、全流程离线、支持明暗双主题。
 
@@ -78,3 +78,8 @@ AGPL-3.0 开源。许可全文见包内 LICENSE.txt 与 licenses/AGPL-3.0.txt。
 - SAM2（facebookresearch，Apache-2.0；内置权重）
 - scrcpy（Genymobile，Apache-2.0；已内置 V4.1，随包分发）
 请在使用与再分发时遵守各自许可证。
+
+商标声明
+--------
+本工具及 “SGyolo” 品牌与 Ultralytics 及其 YOLO 商标无任何隶属、赞助或授权关系。
+本工具使用的 ultralytics 代码与 YOLO 预训练权重均按其官方 AGPL-3.0 许可使用。
