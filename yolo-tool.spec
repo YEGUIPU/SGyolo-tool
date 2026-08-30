@@ -49,7 +49,7 @@ exe = EXE(
     a.scripts,
     [],
     exclude_binaries=True,
-    name="YOLO一体化工具",
+    name="SGyolo-一体化工具",
     icon="assets/logo/logo.ico",
     debug=False,
     bootloader_ignore_signals=False,
@@ -70,5 +70,5 @@ coll = COLLECT(
     strip=False,
     upx=False,
     upx_exclude=[],
-    name="YOLO一体化工具",
+    name="SGyolo-一体化工具",
 )

@@ -1,4 +1,4 @@
-# YOLO 一体化工具（SGyolo-tool）
+# SGyolo-一体化工具（SGyolo-tool）
 
 一站式本地 YOLO 训练工具：**截图采集 → 手动/自动标注 → 数据集生成 → 训练 → 推理/导出**。
 
