@@ -1,0 +1,47 @@
+# ---- 运行环境（数 GB，务必不要入库）----
+envs310/
+runtime/
+app/
+
+# ---- 用户数据与运行产物 ----
+workspace/
+data/
+crash.log
+settings.json
+*.log
+
+# ---- 打包产物 ----
+build/
+dist/
+_internal/
+*.exe
+*.spec
+!yolo-tool.spec
+
+# ---- Python 缓存 ----
+__pycache__/
+*.pyc
+*.pyo
+
+# ---- 模型权重（体积大，且受各自许可证约束）----
+assets/models/
+assets/SAM2_weights/*.pt
+
+# ---- 赞助收款码（个人隐私，切勿入库）----
+assets/sponsor/*.png
+assets/sponsor/*.jpg
+assets/sponsor/*.jpeg
+
+# ---- 第三方二进制 ----
+adb/
+scrcpy/
+
+# ---- 系统与编辑器 ----
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# ---- 站点内部操作指引（不对外发布）----
+GitHub上传步骤*.md
+assets/sponsor/*.txt

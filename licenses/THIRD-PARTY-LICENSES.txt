@@ -1,0 +1,151 @@
+THIRD-PARTY LICENSES
+====================
+YOLO 一体化工具（yolo-tool）第三方组件许可证声明
+本文件汇总本软件所集成 / 依赖的全部第三方组件的许可信息。
+各组件版权归其原作者所有。请在使用与再分发本软件时遵守下列各许可证。
+
+【本项目自身许可证】
+本工具自身代码（src/ 下全部 .py）按 GNU Affero General Public License v3.0
+（AGPL-3.0）授权，全文见包内 LICENSE.txt 与 licenses/AGPL-3.0.txt。
+
+【许可证全文】
+本目录下 licenses/ 存放关键许可证全文：
+  - AGPL-3.0.txt        ：GNU AGPL v3 全文（本项目 + ultralytics + YOLO 权重所用）
+  - LGPL-3.0.txt        ：GNU LGPL v3 全文（PySide6 / Qt / Qt 附带 FFmpeg）
+  - NVIDIA-CUDA-EULA.txt：NVIDIA SDK EULA（随 torch cu128 附带的 CUDA 运行库）
+  - THIRD-PARTY-LICENSES.txt（本文件）
+其余组件的许可证全文见其官方仓库 / 随包 dist-info 中的 LICENSE 文件。
+
+------------------------------------------------------------
+1. PySide6 6.11.2（Qt for Python，含 Qt6 库）
+   许可证：LGPL v3（本目录 LGPL-3.0.txt 为全文）
+   来源：https://pypi.org/project/PySide6/
+   Qt 源码获取：https://code.qt.io/ 或 https://download.qt.io/
+   LGPL v3 书面要约（第 6 条）：
+     本软件动态链接 Qt/PySide6 库（Qt6Core/Qt6Gui/Qt6Widgets 等 .dll / .pyd）。
+     按照 LGPL v3 要求，特此提供书面要约（有效期自本文件发布之日起三年）：
+     可联系本软件分发者获取本软件所用 Qt 库版本的对应源代码；
+     也可直接从官方渠道获取：https://code.qt.io/cgit/qt/qtbase.git
+     用户享有替换 / 升级这些库文件的权利（替换 envs310\Lib\site-packages\PySide6\ 下对应文件即可）。
+   （注：本软件整体按 AGPL-3.0 授权，LGPL 组件与 AGPL 组件聚合分发，符合各自许可。）
+
+1b. FFmpeg（Qt6 QtMultimedia 附带，位于 PySide6 包内）
+    许可证：LGPL-2.1-or-later（FFmpeg 本身为 LGPL-2.1-or-later 或 GPL-2.0-or-later，
+            取决于编译配置；Qt 官方以 LGPL 配置构建，故此处按 LGPL-2.1-or-later 声明）
+    涉及文件（envs310\Lib\site-packages\PySide6\）：
+      avcodec-61.dll / avformat-61.dll / avutil-59.dll
+      swresample-5.dll / swscale-8.dll
+    来源：https://ffmpeg.org/
+    LGPL 源码要约：同上文 Qt 书面要约，Qt 发行版中对应 FFmpeg 组件的
+    可修改源码可从 https://download.qt.io/ 或 https://code.qt.io/ 获取；
+    用户亦可替换上述 .dll 文件。
+
+2. ncnn / pnnx
+   许可证：BSD-3-Clause
+   版权：Copyright (c) Tencent（ncnn 团队）
+   来源：https://github.com/Tencent/ncnn  |  https://github.com/Tencent/ncnn/blob/master/tools/pnnx
+
+3. PyTorch 2.11.0+cu128
+   许可证：BSD-3-Clause（随包包含 NVIDIA CUDA 运行库，见第 13 条）
+   来源：https://github.com/pytorch/pytorch
+
+4. ultralytics（YOLO 训练/推理库）
+   许可证：AGPL-3.0
+   说明：本软件【已内置】此组件及其 YOLO 预训练权重（V8/V11/V26 的 n/s/m），
+         作为 AGPL-3.0 组件与主程序合并分发，整体作品按 AGPL-3.0 授权。
+         本软件本地离线运行，不提供网络服务，不触发 AGPL 第 13 条网络条款。
+   源码：https://github.com/ultralytics/ultralytics
+
+   —— YOLO 预训练权重（AGPL-3.0）说明 ——
+   a) 本软件【已内置】YOLO 官方预训练权重（assets\models\ 下 V8/V11/V26 的 n/s/m），
+      作为 AGPL-3.0 组件随本工具合并分发，接收方同样受 AGPL-3.0 约束。
+   b) 用户使用 ultralytics 训练产出的 best.pt / 权重文件，同样受 AGPL-3.0 约束。
+      再分发给他人时，须一并按 AGPL-3.0 提供源码（或指向 ultralytics 官方仓库）
+      并保留许可证声明。
+
+5. SAM2（facebookresearch/sam2）
+   许可证：Apache-2.0（代码与模型权重均适用）
+   内置文件：assets\SAM2_weights\sam2.1_hiera_small.pt
+   来源：https://github.com/facebookresearch/sam2
+   官方原文：The SAM 2 model checkpoints, SAM 2 demo code, and SAM 2 training code
+             are licensed under Apache 2.0.
+
+6. OpenCV (cv2) 4.13
+   许可证：Apache-2.0
+   来源：https://github.com/opencv/opencv
+
+7. Pillow (PIL)
+   许可证：HPND
+   来源：https://github.com/python-pillow/Pillow
+
+8. dxcam
+   许可证：MIT
+   来源：https://github.com/ra1nty/DXcam
+
+9. numpy / scipy / matplotlib
+   许可证：BSD-3-Clause
+   来源：https://numpy.org/  |  https://scipy.org/
+
+10. polars / pyyaml / requests / tqdm / pyyaml_legacy
+    许可证：MIT（polars / requests / tqdm）、MIT（pyyaml）
+    来源：各自官方仓库
+
+11. onnx / onnxruntime（onnxruntime_gpu 1.23.2）/ onnxslim
+    许可证：Apache-2.0 / MIT
+    来源：https://github.com/onnx/onnx  |  https://github.com/microsoft/onnxruntime
+
+12. PyInstaller（打包工具，仅影响打包产物）
+    许可证：GPL-2.0 with bootloader exception
+    说明：其 bootloader 例外条款明确允许用其打包任意许可的程序，不传染。
+    来源：https://github.com/pyinstaller/pyinstaller
+
+13. NVIDIA CUDA / cuDNN（随 PyTorch cu128 附带的运行库）
+    许可证：NVIDIA Software License Agreement（EULA）
+    说明：NVIDIA CUDA 运行库随本软件再分发。按 NVIDIA 许可要求保留其许可协议与
+          商标声明。EULA 全文见本目录 NVIDIA-CUDA-EULA.txt，亦可访问
+          https://docs.nvidia.com/cuda/eula/index.html
+
+14. Python 3.10 解释器（envs310）
+    许可证：PSF License Agreement（Python Software Foundation）
+    来源：https://www.python.org/
+
+15. adb / platform-tools（真机连接）
+    许可证：Apache-2.0
+    来源：https://developer.android.com/tools/releases/platform-tools
+
+16. scrcpy（投屏，可选）及其附带依赖
+    版本：V4.1
+    说明：本软件【已随包分发】scrcpy 完整二进制，位于包内 scrcpy\ 目录，
+         开箱即用，无需联网获取。scrcpy 动态链接下列独立库，按各自许可证再分发
+         （mere aggregation，copyleft 不向本程序延伸）：
+
+    a) scrcpy 本体
+       许可证：Apache-2.0
+       完整许可证全文见本目录 scrcpy-LICENSE.txt。
+
+    b) FFmpeg（avcodec-62 / avformat-62 / avutil-60 / swresample-6 等 .dll）
+       许可证：GNU GPL-2.0（最保守声明；实际适用 GPL-2.0 还是 LGPL-2.1 由
+               scrcpy 的预编译 FFmpeg 构建决定）
+       完整许可证全文见本目录 FFmpeg-LICENSE.txt（GPL-2.0 全文）。
+       GPL/LGPL 均要求附源码要约：对应可修改源码可从
+       https://github.com/Genymobile/scrcpy 与 https://ffmpeg.org/ 获取，
+       亦可替换包内对应 .dll 文件。
+
+    c) libusb（libusb-1.0.dll）
+       许可证：LGPL-2.1
+       完整许可证全文见本目录 libusb-LICENSE.txt（LGPL-2.1 全文）。
+       LGPL 源码要约：源码可从 https://github.com/libusb/libusb 获取，
+       用户可替换 libusb-1.0.dll。
+
+    d) SDL3（SDL3.dll）
+       许可证：zlib
+       完整许可证全文见本目录 SDL3-LICENSE.txt（zlib 全文）。
+       源码：https://github.com/libsdl-org/SDL
+    来源：https://github.com/Genymobile/scrcpy
+
+------------------------------------------------------------
+整体声明：
+本软件为本地离线工具，不提供任何网络服务。
+本软件及其内置的 ultralytics / YOLO 权重按 AGPL-3.0 授权；GUI 的 Qt/PySide6 组件
+按 LGPL 授权并与 AGPL 组件聚合分发。其余组件按各自许可证（BSD / Apache / MIT 等）使用。
+再分发本软件时，须遵守包内 LICENSE.txt 与本文所列全部第三方许可义务。

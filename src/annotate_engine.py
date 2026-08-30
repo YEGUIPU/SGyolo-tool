@@ -1,0 +1,352 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+# Copyright (c) 2026 SGyolo-tool.
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Licensed under the GNU Affero General Public License v3.0 (see LICENSE.txt).
+
+"""SAM / 检测框 自动标注引擎（独立子进程）。
+
+GUI 不 import ultralytics/SAM，而是通过命令行参数调用本引擎；本引擎内才真正
+import ultralytics 与 SAM2，与 GUI 严格解耦。
+
+完全离线设计：本引擎绝不联网下载权重。用户必须提供本地检测权重(det_model)，
+以及（仅 seg 模式需要）本地 SAM 权重或使用内置的 sam2.1_hiera_small 权重。
+输入图片与权重都在本机。
+
+两种标注模式（--mode）：
+  fast（推荐，可到一秒数张）：只用 YOLO 检测出边界框，直接写标签，不跑分割。
+       对「单类、每张一个目标」的简单图足够快，输出即可用于训练。
+  seg（精确，但慢）：YOLO 检测 + SAM2 分割，输出贴合物体的掩码。
+       CPU 下每张约 7~10 秒，边缘精确，适合需要语义分割的训练集。
+  fast 模式不需要 SAM 权重；seg 模式可用内置 sam2.1_hiera_small 或用户自选权重。
+
+输出：
+  每张图同名 .txt 标签 + 一份 classes.txt（类别名，行号=类别 id）。
+  - default --format poly：YOLO 分割格式，每行 "<cls> <poly 归一化点对>"
+    （fast 模式下把检测框转成 4 点多边形；seg 模式下为 SAM 掩码多边形）
+  - 若 --format bbox：输出检测框标签（fast 直接用检测框；seg 把掩码转外接框）
+
+用法：
+  python annotate_engine.py --images IMG_DIR --det DET.pt --out OUT_DIR
+                            [--mode fast|seg] [--sam SAM.pt|auto]
+                            [--format poly|bbox] [--conf 0.25] [--imgsz 640]
+                            [--max-det 100] [--classes 0,1] [--device cpu]
+
+退出码：0 成功；非 0 失败。成功后输出 ANNOTATED_N=<数量>。
+"""
+import argparse
+import glob
+import os
+import sys
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="SAM / 检测框 自动标注引擎（离线）")
+    ap.add_argument("--images", required=True, help="待标注图片所在目录")
+    ap.add_argument("--det", required=True, help="本地 YOLO 检测权重 .pt")
+    ap.add_argument("--out", required=True, help="标签输出目录")
+    ap.add_argument("--mode", choices=["fast", "seg"], default="fast",
+                    help="fast=仅检测框(快,免SAM); seg=YOLO+SAM2精确分割(慢)")
+    ap.add_argument("--sam", default="auto",
+                    help="SAM 权重 .pt；'auto'=使用内置 sam2.1_hiera_small（仅 seg 需要）")
+    ap.add_argument("--format", default="poly", choices=["poly", "bbox"], help="标签格式")
+    ap.add_argument("--conf", type=float, default=0.25)
+    ap.add_argument("--iou", type=float, default=0.45)
+    ap.add_argument("--imgsz", type=int, default=640)
+    ap.add_argument("--max-det", type=int, default=300)
+    ap.add_argument("--classes", default="", help="可选：仅标注这些类别，逗号分隔")
+    ap.add_argument("--device", default="cpu")
+    a = ap.parse_args(argv)
+
+    os.environ["YOLO_OFFLINE"] = "1"
+    os.environ["WANDB_MODE"] = "offline"
+    os.environ["MPLBACKEND"] = "Agg"
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    os.environ["ULTRALYTICS_HUB_API_KEY"] = "None"
+
+    if not os.path.isdir(a.images):
+        log("[错误] 图片目录不存在: %s" % a.images)
+        return 1
+    if not os.path.isfile(a.det):
+        log("[错误] 检测权重不存在: %s（离线模式不下载，请提供本地 .pt）" % a.det)
+        return 1
+    if a.mode == "seg":
+        if a.sam.lower() != "auto" and not os.path.isfile(a.sam):
+            log("[错误] SAM 权重不存在: %s（离线模式不下载，请提供本地 .pt）" % a.sam)
+            return 1
+    os.makedirs(a.out, exist_ok=True)
+
+    exts = (".jpg", ".jpeg", ".png", ".bmp", ".webp")
+    imgs = [f.replace("\\", "/") for f in
+            glob.glob(os.path.join(a.images, "**", "*.*"), recursive=True)
+            if f.lower().endswith(exts)]
+    imgs.sort()
+    if not imgs:
+        log("[错误] 图片目录下没有图片文件")
+        return 1
+    log("[信息] 找到 %d 张图片 → %s 模式自动标注…" % (len(imgs), "检测框(快速)" if a.mode == "fast" else "SAM2分割(精确)"))
+
+    import numpy as np
+    if not base.ensure_ultralytics():
+        return 1
+    from ultralytics import YOLO
+
+    cls = None
+    if a.classes.strip():
+        cls = [int(x) for x in a.classes.replace("，", ",").split(",") if x.strip()]
+
+    log("[信息] det_model=%s" % a.det)
+    log("[信息] 模式=%s  格式=%s" % (a.mode, a.format))
+
+    # 类别名文件 classes.txt
+    try:
+        det = YOLO(a.det)
+        names = list(det.names.values())
+        with open(os.path.join(a.out, "classes.txt"), "w", encoding="utf-8") as fh:
+            fh.write("\n".join(names))
+        log("[信息] 已写出类别名 classes.txt（%d 类）" % len(names))
+    except Exception as e:
+        log("[警告] 未能读取检测模型类别名: %s" % e)
+
+    # 跑 YOLO 检测，逐图写标签
+    labeled = 0
+    if a.mode == "fast":
+        labeled = _run_fast(a, imgs, cls)
+    else:
+        labeled = _run_seg(a, imgs, cls)
+
+    label_files = [f for f in glob.glob(os.path.join(a.out, "*.txt"))
+                   if os.path.basename(f).lower() != "classes.txt"]
+    log("[完成] 生成标签 %d 个 → %s" % (len(label_files), a.out))
+    try:
+        labeled = len(label_files)
+    except Exception:
+        pass
+    print("ANNOTATED_N=%d" % labeled, flush=True)
+    print("ANNOTATED_OUT=%s" % a.out, flush=True)
+    return 0
+
+
+def _run_fast(a, imgs, cls):
+    """fast：仅 YOLO 检测框，直接写标签。速度快，免 SAM。"""
+    if not base.ensure_ultralytics():
+        return 1
+    from ultralytics import YOLO
+    log("[加载] 检测模型…")
+    det = YOLO(a.det)
+    n = 0
+    for idx, img in enumerate(imgs, 1):
+        r = det.predict(img, conf=a.conf, iou=a.iou, imgsz=a.imgsz,
+                        max_det=a.max_det, classes=cls, device=a.device)[0]
+        base = os.path.splitext(os.path.basename(img))[0]
+        lines = []
+        for box, cid in zip(r.boxes.xyxy, r.boxes.cls):
+            x1, y1, x2, y2 = (float(t) for t in box.tolist())
+            W, H = r.orig_shape[1], r.orig_shape[0]
+            if W <= 0 or H <= 0:
+                continue
+            cx = (x1 + x2) / 2 / W
+            cy = (y1 + y2) / 2 / H
+            bw = (x2 - x1) / W
+            bh = (y2 - y1) / H
+            if a.format == "poly":
+                # 4 点矩形多边形（左上起顺时针）
+                xs = [x1 / W, x2 / W, x2 / W, x1 / W]
+                ys = [y1 / H, y1 / H, y2 / H, y2 / H]
+                pts = " ".join("%.6f %.6f" % p for p in zip(xs, ys))
+                lines.append("%d %s" % (int(cid), pts))
+            else:
+                lines.append("%d %.6f %.6f %.6f %.6f" % (int(cid), cx, cy, bw, bh))
+        _write_txt(os.path.join(a.out, base + ".txt"), lines)
+        if lines:
+            n += 1
+        if idx % 20 == 0 or idx == len(imgs):
+            log("[进度] %d/%d 张，已标注 %d 张" % (idx, len(imgs), n))
+    log("[完成] fast 检测框标注：%d 张" % n)
+    return n
+
+
+def _write_txt(path, lines):
+    with open(path, "w", encoding="utf-8") as fh:
+        if lines:
+            fh.write("\n".join(lines) + "\n")
+
+
+def _run_seg(a, imgs, cls):
+    """seg：YOLO 检测 + SAM2 分割，输出贴合物体的多边形/掩码。精确但慢。"""
+    import numpy as np
+    if not base.ensure_ultralytics():
+        return 1
+    from ultralytics import YOLO
+
+    log("[加载] 检测模型…")
+    det = YOLO(a.det)
+
+    # 定位 SAM 权重
+    sam_ckpt = a.sam
+    if sam_ckpt.lower() == "auto":
+        builtin = ""
+        try:
+            import base
+            builtin = base.find_sam2_weight()
+        except Exception:
+            pass
+        if not builtin:
+            builtin = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                   "assets", "SAM2_weights", "sam2.1_hiera_small.pt")
+        if os.path.isfile(builtin):
+            sam_ckpt = builtin
+            log("[信息] 使用内置 SAM2 权重: %s" % os.path.basename(builtin))
+        else:
+            log("[错误] 未找到内置 SAM2 权重，请用 --sam 指定本地权重")
+            return 0
+    elif os.path.isfile(sam_ckpt):
+        # 判断是 SAM2(.pt/safetensors/pth) 还是 ultralytics 的 SAM(sam_b.pt)
+        if os.path.basename(sam_ckpt).lower().startswith("sam_b"):
+            log("[警告] 检测到 sam_b.pt（ultralytics SAM1）。为获得最佳速度，建议使用内置 sam2.1_hiera_small。")
+        log("[信息] 使用 SAM 权重: %s" % sam_ckpt)
+    else:
+        log("[错误] SAM 权重不存在: %s" % sam_ckpt)
+        return 0
+
+    predictor = _build_sam2_predictor(sam_ckpt, a.device)
+    if predictor is None:
+        return 0
+    log("[加载] SAM2 图像分割器就绪")
+
+    n = 0
+    for idx, img in enumerate(imgs, 1):
+        try:
+            res = _seg_one_image(predictor, det, img, a, cls)
+        except Exception as e:
+            log("[警告] %s 标注失败: %s" % (os.path.basename(img), e))
+            res = None
+        base = os.path.splitext(os.path.basename(img))[0]
+        if res:
+            _write_txt(os.path.join(a.out, base + ".txt"), res)
+            n += 1
+        if idx % 5 == 0 or idx == len(imgs):
+            log("[进度] %d/%d 张，已标注 %d 张" % (idx, len(imgs), n))
+    log("[完成] seg SAM2 标注：%d 张" % n)
+    return n
+
+
+def _build_sam2_predictor(ckpt, device="cpu"):
+    """构建 SAM2 图像预测器。返回 (predictor, model) 或 None。"""
+    try:
+        import torch
+        import sam2
+        from sam2.build_sam import build_sam2
+        from sam2.sam2_image_predictor import SAM2ImagePredictor
+
+        data_file = ckpt + (".safetensors" if not any(ckpt.lower().endswith(e) for e in (".pt", ".pth", ".safetensors")) else "")
+        cfg = "configs/sam2.1/sam2.1_hiera_s.yaml"
+        # 依据文件名选配置文件
+        bn = os.path.basename(ckpt).lower()
+        if "base_plus" in bn or "b+" in bn:
+            cfg = "configs/sam2.1/sam2.1_hiera_b+.yaml"
+        elif "large" in bn or "_l." in bn:
+            cfg = "configs/sam2.1/sam2.1_hiera_l.yaml"
+        elif "small" in bn or "_s." in bn:
+            cfg = "configs/sam2.1/sam2.1_hiera_s.yaml"
+        log("[信息] SAM2 config=%s" % cfg)
+        model = build_sam2(cfg, ckpt, device=device)
+        return SAM2ImagePredictor(model)
+    except Exception as e:
+        log("[错误] SAM2 加载失败: %s" % e)
+        import traceback
+        traceback.print_exc()
+        return None
+
+
+def _seg_one_image(predictor, det, img, a, cls):
+    """对单张图：YOLO 检测出框 → 逐个框用 SAM2 分割 → 生成标签行。"""
+    import numpy as np
+
+    r = det.predict(img, conf=a.conf, iou=a.iou, imgsz=a.imgsz,
+                    max_det=a.max_det, classes=cls, device=a.device)[0]
+    if len(r.boxes) == 0:
+        return []
+
+    image = r.orig_img  # BGR numpy (H,W,3)
+    H, W = image.shape[:2]
+    if H <= 0 or W <= 0:
+        return []
+
+    predictor.set_image(image)
+    lines = []
+    for box, cid in zip(r.boxes.xyxy, r.boxes.cls):
+        x1, y1, x2, y2 = [max(0, min(v, dim)) for v, dim in
+                          zip([float(t) for t in box.tolist()], [W, H, W, H])]
+        if x2 <= x1 + 1 or y2 <= y1 + 1:
+            continue
+        masks, scores, _ = predictor.predict(
+            point_coords=None, point_labels=None,
+            box=np.array([[x1, y1, x2, y2]], dtype=np.float32),
+            multimask_output=True,
+        )
+        cid = int(cid)
+        if masks is None or len(masks) == 0:
+            continue
+        # 取分数最高掩码
+        best = masks[np.argmax(scores)] if scores is not None and len(scores) else masks[0]
+        best = best.astype(bool)
+        ys, xs = np.where(best)
+        if len(xs) < 10:
+            continue
+        if a.format == "bbox":
+            xmin, xmax = xs.min(), xs.max()
+            ymin, ymax = ys.min(), ys.max()
+            cx = (xmin + xmax) / 2 / W
+            cy = (ymin + ymax) / 2 / H
+            bw = (xmax - xmin) / W
+            bh = (ymax - ymin) / H
+            lines.append("%d %.6f %.6f %.6f %.6f" % (cid, cx, cy, bw, bh))
+        else:
+            # 把掩码轮廓简化为多边形（approxPolyDP）
+            mask_uint8 = (best * 255).astype(np.uint8)
+            contours, _ = cv2_findContours(mask_uint8)
+            if not contours:
+                continue
+            contour = max(contours, key=cv2_contourArea)
+            if cv2_contourArea(contour) < 5:
+                continue
+            eps = 1.0
+            poly = cv2_approxPolyDP(contour, eps, True)
+            poly = poly.reshape(-1, 2)
+            # 归一化 + 限 30 点以内（YOLO 训练常用的点数上限，超出可加大 eps 重轮廓）
+            if len(poly) > 50:
+                eps = max(2.0, float(cv2_arcLength(contour, True)) * 0.01)
+                poly = cv2_approxPolyDP(contour, eps, True).reshape(-1, 2)
+            pts = " ".join("%.4f %.4f" % (px / W, py / H) for px, py in poly[:64])
+            lines.append("%d %s" % (cid, pts))
+    return lines
+
+
+# ---- opencv 辅助（延迟导入，避免 fast 模式拖慢启动） ----
+def cv2_findContours(mask):
+    import cv2
+    return cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+
+def cv2_contourArea(cnt):
+    import cv2
+    return cv2.contourArea(cnt)
+
+
+def cv2_approxPolyDP(cnt, eps, closed):
+    import cv2
+    return cv2.approxPolyDP(cnt, eps, closed)
+
+
+def cv2_arcLength(cnt, closed):
+    import cv2
+    return cv2.arcLength(cnt, closed)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
