@@ -2243,11 +2243,30 @@ class MainWindow(QMainWindow):
         self.ds_cls.setText(self.pm.classes_path())
         self.ds_out.setText(self.pm.next_dataset_dir("dataset"))
 
+    def _ensure_classes_file(self):
+        """数据集引擎要求 classes.txt 实体存在；缺失时从已知类别物化生成，
+        避免「经典」报错 classes.txt 不存在。若无任何类别则提示用户先添加。"""
+        cls = self.ds_cls.text() or self.pm.classes_path()
+        if os.path.isfile(cls):
+            return True
+        names = self.pm.load_classes()
+        if not names:
+            QMessageBox.warning(self, "提示",
+                                "尚未定义任何类别，请先在「标注」页添加类别，再生成数据集。")
+            return False
+        os.makedirs(self.pm.current, exist_ok=True)
+        self.pm.save_classes(names)
+        if not self.ds_cls.text().strip():
+            self.ds_cls.setText(self.pm.classes_path())
+        return True
+
     def _ds_run(self):
         # 数据集直接生成在工作区 datasets/<dataset>_NNN（自动递增，绝不覆盖）
         out = self.pm.next_dataset_dir("dataset") if self.pm.current else \
             (self.ds_out.text() or self.pm.next_dataset_dir("dataset"))
         self.ds_out.setText(out)
+        if not self._ensure_classes_file():
+            return
         args = ["--images", self.ds_imgdir.text() or self.pm.images_dir(),
                 "--classes", self.ds_cls.text() or self.pm.classes_path(),
                 "--out", out, "--val", str(self.ds_val.value())]
