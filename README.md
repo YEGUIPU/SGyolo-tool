@@ -4,6 +4,8 @@
 
 全程离线运行 · 绿色免安装 · 明暗双主题 · 自带 Python 运行环境。
 
+**源码仓库**：https://github.com/YEGUIPU/SGyolo-tool（AGPL-3.0 开源）
+
 ---
 
 ## 功能

@@ -135,8 +135,6 @@ def main(argv=None):
             except Exception:
                 pass
 
-    YOLO.add_callback("on_train_epoch_end", _check_stop)
-
     # device=auto → 交给 ultralytics 自动选择（有 GPU 用 GPU，否则 CPU）
     dev = "" if a.device in ("auto", "自动检测") else a.device
 
@@ -160,6 +158,7 @@ def main(argv=None):
 
     if resume_pt:
         model = YOLO(resume_pt)
+        model.add_callback("on_train_epoch_end", _check_stop)
         log("[信息] 续训模式开始（data=%s epochs=%s）" % (a.data, a.epochs))
         result = model.train(
             data=a.data, epochs=a.epochs, imgsz=a.imgsz, batch=a.batch,
@@ -176,6 +175,7 @@ def main(argv=None):
             return 1
         a.weights = w
         model = YOLO(a.weights)
+        model.add_callback("on_train_epoch_end", _check_stop)
         log("[信息] 从头训练：weights=%s data=%s epochs=%s imgsz=%s batch=%s device=%s" % (
             a.weights, a.data, a.epochs, a.imgsz, a.batch, a.device))
         result = model.train(

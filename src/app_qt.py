@@ -304,6 +304,10 @@ class RegionSelect(QWidget):
 
     def __init__(self):
         super().__init__(None, Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint)
+        # 必须开启背景透明，否则半透明遮罩被当不透明黑底渲染 → 全屏黑，看不到桌面/被截窗口
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        # 不抢焦点，选取区域时其它窗口保持激活状态（便于看清要截的内容）
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self.setWindowTitle("选择截图区域 — 拖拽框选，Esc 取消")
         screen = QApplication.primaryScreen()
         if screen:
@@ -513,10 +517,14 @@ class ProjectManager:
 
     def list_images(self):
         exts = (".jpg", ".jpeg", ".png", ".bmp", ".webp")
-        if not self.images_dir():
+        d = self.images_dir()
+        if not d:
             return []
-        return sorted(f for f in glob.glob(os.path.join(self.images_dir(), "*.*"))
-                      if f.lower().endswith(exts))
+        files = [f for f in glob.glob(os.path.join(d, "*.*")) if f.lower().endswith(exts)]
+        # 按修改时间升序，保证列表末尾（items[-1]）就是最新一张，与预览逻辑一致。
+        # 不要按文件名首字母排序——cap_/adb_/win_ 前缀不同会让最新截图排错位置
+        # （如 cap_<时间戳> 被排到最上，预览却显示到最下那张），导致本机截屏不自动显示。
+        return sorted(files, key=lambda p: (os.path.getmtime(p), os.path.basename(p)))
 
     def image_status(self):
         imgs = self.list_images()
@@ -882,7 +890,7 @@ class MainWindow(QMainWindow):
             self.lb_cur.setToolTip("")
         self._fit_cur_label()
 
-    def _run_async(self, engine_script, args, log_widget, on_done=None, cwd=None, on_exit=None):
+    def _run_async(self, engine_script, args, log_widget, on_done=None, cwd=None, on_exit=None, on_line=None):
         if self._worker and self._worker.isRunning():
             QMessageBox.information(self, "提示", "已有任务在运行，请稍候")
             return None
@@ -891,8 +899,16 @@ class MainWindow(QMainWindow):
         self._worker = w
         self._append_log(log_widget, "▶ 启动 %s %s" % (engine_script, " ".join(args)))
 
-        def on_line(s):
+        def on_line_default(s):
             self._append_log(log_widget, s)
+
+        def on_line2(s):
+            on_line_default(s)
+            if on_line:
+                try:
+                    on_line(s)
+                except Exception:
+                    pass
 
         def on_done2(rc):
             self._append_log(log_widget, "═" * 40)
@@ -902,7 +918,7 @@ class MainWindow(QMainWindow):
             self.refresh_project_header()
             if on_exit:
                 on_exit(rc)
-        w.line.connect(on_line)
+        w.line.connect(on_line2)
         w.done.connect(on_done2)
         w.start()
         return w
@@ -1005,50 +1021,61 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("已切换到%s主题" % label)
 
     def _show_about(self):
-        """关于窗口：软件简介 + 完整开源协议清单，随当前主题着色。"""
-        from PySide6.QtWidgets import QTextBrowser
+        """关于窗口：软件简介 + 完整开源协议清单，随当前主题着色。
+        主体放入 QScrollArea：固定窗口高度 + 顶部弹性控件会把底部赞助文案的
+        QLabel 高度压到不足两行，导致文案被竖向裁剪（只显示到“如果它帮到”）。"""
+        from PySide6.QtWidgets import QScrollArea, QTextBrowser
 
         dlg = QDialog(self)
         dlg.setWindowTitle("关于")
-        dlg.resize(600, 640)
+        dlg.resize(680, 680)
         lay = QVBoxLayout(dlg)
         lay.setContentsMargins(18, 16, 18, 14)
         lay.setSpacing(8)
 
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        body = QWidget()
+        cv = QVBoxLayout(body)
+        cv.setContentsMargins(2, 2, 10, 2)
+        cv.setSpacing(8)
+
         title = QLabel("YOLO 一体化工具")
         title.setStyleSheet("font-size:20px;font-weight:700;color:%s;" % ACCENT)
-        lay.addWidget(title)
+        cv.addWidget(title)
 
         ver = QLabel("版本 v%s（离线 · 绿色免安装）" % base.tool_version())
         ver.setStyleSheet("font-size:12px;color:%s;" % MUTED)
-        lay.addWidget(ver)
+        cv.addWidget(ver)
 
         intro = QLabel(
             "一站式本地 YOLO 工具：截图采集 → 手动/自动标注 → 数据集生成 → 训练 → 推理/导出。"
             "真·离线一体化：自带 Python 运行环境，并已内置 ultralytics 训练/推理库及各 YOLO "
-            "官方预训练权重（V8/V11/V26），用户零下载、零环境依赖，随附即用。\n\n"
+            "官方预训练权重（V8/V11/V26），用户零下载、零环境依赖，随附即用。<br/><br/>"
             "开源声明：本工具按 <b>GNU AGPL-3.0</b> 授权，使用/修改/再分发须遵守其要求"
             "（详见包内 LICENSE.txt）。内置 SAM2 权重遵循其官方 Apache-2.0 许可。本工具不提供任何网络服务。")
         intro.setWordWrap(True)
+        intro.setTextFormat(Qt.TextFormat.RichText)  # 显式开启富文本，否则 <b> 等标签原样显示
         intro.setStyleSheet("font-size:13px;color:%s;" % TEXT)
-        lay.addWidget(intro)
+        cv.addWidget(intro)
 
         disclaimer = QLabel(
             "声明：本工具及 “SGyolo” 品牌与 Ultralytics 及其 YOLO 商标无任何隶属、赞助或授权关系。"
             "本工具使用的 ultralytics 代码与 YOLO 预训练权重均按其官方 AGPL-3.0 许可使用。")
         disclaimer.setWordWrap(True)
         disclaimer.setStyleSheet("font-size:11px;color:%s;margin-top:2px;" % MUTED)
-        lay.addWidget(disclaimer)
+        cv.addWidget(disclaimer)
 
         sep = QFrame()
         sep.setFrameShape(QFrame.Shape.HLine)
         sep.setStyleSheet("background:%s;color:%s;" % (BORDER, BORDER))
-        lay.addWidget(sep)
+        cv.addWidget(sep)
 
         cap = QLabel("开源协议清单（本工具集成/调用了以下项目，各自遵守其许可证）")
         cap.setWordWrap(True)
         cap.setStyleSheet("font-size:12px;font-weight:600;color:%s;" % ACCENT2)
-        lay.addWidget(cap)
+        cv.addWidget(cap)
 
         brow = QTextBrowser()
         brow.setStyleSheet(
@@ -1070,11 +1097,13 @@ class MainWindow(QMainWindow):
         brow.setHtml(html)
         brow.setOpenExternalLinks(False)
         brow.anchorClicked.connect(self._open_about_link)
-        lay.addWidget(brow, 1)
+        cv.addWidget(brow, 1)
 
         sp = self._build_sponsor_box()
-        if sp is not None:
-            lay.addWidget(sp)
+        cv.addWidget(sp)
+
+        scroll.setWidget(body)
+        lay.addWidget(scroll, 1)
 
         btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         btns.rejected.connect(dlg.reject)
@@ -1082,12 +1111,12 @@ class MainWindow(QMainWindow):
         dlg.exec()
 
     def _build_sponsor_box(self):
-        """关于页赞助区：展示 assets\\sponsor\\ 下的收款码图片。
+        """关于页底部栏：左侧开发者联系方式 + 赞助文案，右侧收款码（微信/支付宝）。
 
-        图片缺失时返回 None，关于页自动隐藏该区块（不影响其它内容）。
-        约定文件名 wechat.png（微信）/ alipay.png（支付宝），二者可只放其一。
-        """
+        约定文件名 wechat.png（微信）/ alipay.png（支付宝），二者可只放其一；
+        无收款码时仍显示联系方式。所有文字均自适应，无固定宽高。"""
         from PySide6.QtGui import QPixmap
+        from PySide6.QtWidgets import QSizePolicy
 
         d = os.path.join(base.ASSETS_DIR, "sponsor")
         found = []
@@ -1096,39 +1125,51 @@ class MainWindow(QMainWindow):
             pm = QPixmap(p) if os.path.isfile(p) else QPixmap()
             if not pm.isNull():
                 found.append((label, pm))
-        if not found:
-            return None
-
         row = QWidget()
         h = QHBoxLayout(row)
-        h.setContentsMargins(0, 0, 0, 0)
-        h.setSpacing(18)
-        h.addStretch(1)
-        for label, pm in found:
-            cell = QWidget()
-            cv = QVBoxLayout(cell)
-            cv.setContentsMargins(0, 0, 0, 0)
-            cv.setSpacing(4)
-            img = QLabel()
-            img.setPixmap(pm.scaledToWidth(116, Qt.TransformationMode.SmoothTransformation))
-            cv.addWidget(img, 0, Qt.AlignmentFlag.AlignHCenter)
-            tx = QLabel(label)
-            tx.setStyleSheet("font-size:12px;color:%s;" % MUTED)
-            cv.addWidget(tx, 0, Qt.AlignmentFlag.AlignHCenter)
-            h.addWidget(cell)
-        h.addStretch(1)
+        h.setContentsMargins(0, 4, 0, 0)
+        h.setSpacing(16)
 
-        wrap = QWidget()
-        v = QVBoxLayout(wrap)
-        v.setContentsMargins(0, 4, 0, 0)
-        v.setSpacing(6)
+        # ---- 左栏：开发者联系方式 + 赞助文案（占满可用宽度，文字自适应换行） ----
+        left = QWidget()
+        lv = QVBoxLayout(left)
+        lv.setContentsMargins(0, 0, 0, 0)
+        lv.setSpacing(4)
         tip = QLabel(
             "本工具免费开源（AGPL-3.0）。如果它帮到了你，欢迎扫码赞助支持开发——纯自愿，不影响任何功能。")
         tip.setWordWrap(True)
+        tip.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         tip.setStyleSheet("font-size:12px;color:%s;" % MUTED)
-        v.addWidget(tip, 0, Qt.AlignmentFlag.AlignHCenter)
-        v.addWidget(row)
-        return wrap
+        lv.addWidget(tip)
+        contact = QLabel(
+            "联系开发者 / 反馈问题 / 获取最新版：<br/>"
+            "· GitHub：<a href='https://github.com/YEGUIPU/SGyolo-tool'>"
+            "github.com/YEGUIPU/SGyolo-tool</a>（Issues）<br/>"
+            "· 邮箱：<a href='mailto:1185075794@qq.com'>1185075794@qq.com</a>")
+        contact.setWordWrap(True)
+        contact.setTextFormat(Qt.TextFormat.RichText)
+        contact.setOpenExternalLinks(True)
+        contact.setStyleSheet("font-size:12px;color:%s;margin-top:4px;" % ACCENT2)
+        lv.addWidget(contact)
+        lv.addStretch(1)
+
+        if found:
+            right = QWidget()
+            rv = QVBoxLayout(right)
+            rv.setContentsMargins(0, 0, 0, 0)
+            rv.setSpacing(4)
+            for label, pm in found:
+                img = QLabel()
+                img.setPixmap(pm.scaledToWidth(108, Qt.TransformationMode.SmoothTransformation))
+                rv.addWidget(img, 0, Qt.AlignmentFlag.AlignHCenter)
+                tx = QLabel(label)
+                tx.setStyleSheet("font-size:12px;color:%s;" % MUTED)
+                rv.addWidget(tx, 0, Qt.AlignmentFlag.AlignHCenter)
+            h.addWidget(left, 1)
+            h.addWidget(right, 0)
+        else:
+            h.addWidget(left, 1)
+        return row
 
     def _open_about_link(self, url):
         """只允许打开白名单地址（ultralytics 官方仓库），其余链接一律忽略。"""
@@ -1439,15 +1480,16 @@ class MainWindow(QMainWindow):
             return
         out = self.pm.images_dir()
         w = WinCapWorker(hwnd, out, self.cap_adb_loop.value(), self.cap_adb_int.value())
-        # 逐帧实时显示到预览区；完成后 refresh_capture_images 会同步列表并定位到最新一张
-        w.saved.connect(self._cap_show_img)
+        # 逐帧实时显示到预览区并追加到列表；完成后 refresh_capture_images 会同步列表并定位到最新一张
+        w.saved.connect(self._refresh_capture_new)
         w.finished_count.connect(self._on_win_cap_done)
+        w.finished.connect(lambda: self._qt_thread_finished(w, "_cap_win_worker"))
         self._cap_win_worker = w
         w.start()
         self._append_log(self.cap_log, "[窗口] 开始采集窗口 → %s" % out)
 
     def _on_win_cap_done(self, n):
-        self._cap_win_worker = None
+        # 线程对象由 _qt_thread_finished 在 finished 后统一清理，不在此置 None
         self.refresh_capture_images()
         self.refresh_project_header()
         if n < 0:
@@ -1474,9 +1516,17 @@ class MainWindow(QMainWindow):
                 "--loop", str(self.cap_adb_loop.value()),
                 "--interval", str(self.cap_adb_int.value())]
         w = self._run_async("adb_engine.py", args, self.cap_log,
-                            on_done=lambda: self.refresh_capture_images())
+                            on_done=lambda: self.refresh_capture_images(),
+                            on_line=self._on_adb_line)
         self._adb_cap_worker = w
         self._append_log(self.cap_log, "[真机] 开始截屏采集 → %s" % out)
+
+    def _on_adb_line(self, s):
+        """真机引擎每存一张就打印 SHOT_PATH=<路径>，此处捕获以逐张刷新预览区。"""
+        if s.startswith("SHOT_PATH="):
+            p = s[len("SHOT_PATH="):].strip()
+            if p and os.path.isfile(p):
+                self._refresh_capture_new(p)
 
     def _adb_cap_stop(self):
         w = getattr(self, "_adb_cap_worker", None)
@@ -1510,7 +1560,9 @@ class MainWindow(QMainWindow):
 
     def _on_region_chosen(self, l, t, r, b):
         self._region = (l, t, r, b)
-        self._append_log(self.cap_log, "已选区域 %d,%d - %d,%d" % (l, t, r, b))
+        self._append_log(self.cap_log, "已选区域 %d,%d - %d,%d，正在截取…" % (l, t, r, b))
+        # 之前只存坐标没真正截屏 → 框选后无截图。选定后立即触发区域截屏。
+        self._do_shot(silent=True)
 
     def _do_shot(self, silent=False):
         if not self.pm.current:
@@ -1523,17 +1575,43 @@ class MainWindow(QMainWindow):
         if not silent:
             self._append_log(self.cap_log, "摄屏…")
         w = ProcWorker([base.ENV_PYTHON, base.script("screenshot.py")] + args)
-        w.line.connect(lambda s: (self._append_log(self.cap_log, s)))
+
+        def on_line(s):
+            self._append_log(self.cap_log, s)
+            # 每存一张图（引擎打印 SHOT_PATH=）立刻刷新预览区，不等整批结束
+            if s.startswith("SHOT_PATH="):
+                p = s[len("SHOT_PATH="):].strip()
+                if p and os.path.isfile(p):
+                    self._refresh_capture_new(p)
+
+        w.line.connect(on_line)
         w.done.connect(lambda rc: self._on_shot_done(rc))
+        # 绝不在 done 槽里置 None 释放 QThread：done 发射时线程可能还没完全结束，
+        # 立即销毁会撞上 "QThread: Destroyed while thread is still running"(Qt6Core 0xc0000409) 原生崩溃。
+        # 统一交给 finished 信号（线程真正结束）后再安全清理。
+        w.finished.connect(lambda: self._qt_thread_finished(w, "_cap_worker"))
+        if self._cap_worker is not None and self._cap_worker.isRunning():
+            return  # 防御：上一张还在跑就不再叠加
         self._cap_worker = w
         w.start()
 
+    def _qt_thread_finished(self, w, attr):
+        """QThread 的 finished：线程已完全结束，此时释放/清理该 worker 才安全。
+        否则在线程运行中销毁 QThread 对象会导致无 traceback 的原生崩溃(0xc0000409)。"""
+        if getattr(self, attr, None) is w:
+            setattr(self, attr, None)
+        try:
+            w.deleteLater()
+        except Exception:
+            pass
+
     def _on_shot_done(self, rc):
-        self._cap_worker = None
+        # 注意：不在本槽置 self._cap_worker = None（避免销毁运行中的 QThread）；
+        # 线程对象由 _qt_thread_finished 在 finished 后统一清理。
         if rc == 0:
             self.lb_cap_dir.setText("保存到：%s" % self.pm.images_dir())
             self.refresh_capture_images()
-            if self.ck_fire.isChecked() and not self._cap_worker:
+            if self.ck_fire.isChecked():
                 self._cap_timer.start(self.sp_interval.value())
         self.refresh_project_header()
 
@@ -1687,6 +1765,23 @@ class MainWindow(QMainWindow):
         else:
             self.lb_cap_name.setText("%s  (%d×%d)" % (os.path.basename(path), pix.width(), pix.height()))
         self._cap_fit()
+
+    def _refresh_capture_new(self, path):
+        """新存一张图立刻显示：预览区显示该图、右侧列表追加并高亮到该行。
+        供窗口/真机/本机截屏的逐张流式刷新共用，不再等到整批结束才更新。"""
+        if not path or not os.path.isfile(path):
+            return
+        base_name = os.path.basename(path)
+        found = False
+        for i in range(self.cap_imgs.count()):
+            if self.cap_imgs.item(i).text() == base_name:
+                self.cap_imgs.setCurrentRow(i)
+                found = True
+                break
+        if not found:
+            self.cap_imgs.addItem(base_name)
+            self.cap_imgs.setCurrentRow(self.cap_imgs.count() - 1)
+        self._cap_show_img(path)
 
     def _cap_step(self, d):
         items = self.pm.list_images()
@@ -2162,18 +2257,19 @@ class MainWindow(QMainWindow):
         if result["changed"]:
             self._refresh_classes()
         if hasattr(self, "ann_canvas"):
+            # 给刚绘制的形状打上所选/新建类别，随后复位为未选中，不自动勾选
             self.ann_canvas.set_current_class(cid)
+            self.ann_canvas.clear_class()
         self._cls_loading = True
         for i in range(self.lst_cls.count()):
             it = self.lst_cls.item(i)
             if it.data(Qt.ItemDataRole.UserRole) == cid:
-                it.setCheckState(Qt.CheckState.Checked)
                 self.lst_cls.setCurrentItem(it)
-            elif it.checkState() == Qt.CheckState.Checked:
-                it.setCheckState(Qt.CheckState.Unchecked)
+            it.setCheckState(Qt.CheckState.Unchecked)
         self._cls_loading = False
-        self.statusBar().showMessage("当前标注类别：%s" %
-                                     (self.pm.load_classes()[cid] if cid < len(self.pm.load_classes()) else cid))
+        self.statusBar().showMessage(
+            "已为该标注使用类别「%s」；如需持续标注请在左侧自行勾选"
+            % (self.pm.load_classes()[cid] if cid < len(self.pm.load_classes()) else cid))
 
     def _shape_qcolor(self, sh):
         from label.canvas import _color_for
@@ -3023,6 +3119,7 @@ class MainWindow(QMainWindow):
         f.addRow("", row)
 
         binfer = _btn("开始推理", primary=True); binfer.setMinimumHeight(32)
+        binfer.clicked.connect(self._infer_run)
         binfer_row = QHBoxLayout(); binfer_row.addWidget(binfer); binfer_row.addStretch(1)
         card_in.lay.addLayout(binfer_row)   # 占满卡片整行左对齐，不被标签列裁剪
         ll.addWidget(card_in)
