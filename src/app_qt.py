@@ -278,6 +278,7 @@ class ProcWorker(QThread):
         super().__init__()
         self.args = args
         self.cwd = cwd
+        self._proc = None
 
     def run(self):
         env = dict(os.environ)
@@ -288,6 +289,7 @@ class ProcWorker(QThread):
             p = subprocess.Popen(self.args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                  text=True, encoding="utf-8", errors="replace", env=env,
                                  creationflags=creat, cwd=self.cwd)
+            self._proc = p
             for ln in p.stdout:
                 self.line.emit(ln.rstrip("\n"))
             p.stdout.close()
@@ -296,6 +298,17 @@ class ProcWorker(QThread):
         except Exception as e:
             self.line.emit("!! 启动失败: %s" % e)
             self.done.emit(-1)
+
+    def terminate(self):
+        """真正终止底层子进程（Windows TerminateProcess，立即结束），而不是只中断 QThread。
+        否则子进程（如截图/adb 引擎的循环）在界面显示停止后仍会跑完全部次数。
+        子进程被杀后其 stdout 关闭，run() 的读行循环自然结束并走正常 finished 清理。"""
+        p = self._proc
+        if p is not None and p.poll() is None:
+            try:
+                p.terminate()
+            except Exception:
+                pass
 
 
 # ================= 全屏区域选择窗口 =================
@@ -831,15 +844,77 @@ class MainWindow(QMainWindow):
         y = os.path.join(cur, "data.yaml")
         return y if os.path.isfile(y) else ""
 
-    def _ensure_current_data_yaml(self, silent=False):
-        """确保当前数据集已就绪供训练：data.yaml 存在直接返回；
-        当前数据集已有图片+类别+标注但缺 data.yaml → 就地自动生成（含 train/val 划分）；
-        不满足则返回 ''。silent=True 用于切页时的静默触发，失败不强弹窗。"""
+    def _dataset_signature(self):
+        """当前数据集内容指纹：图片+标签文件(名字/大小/最后修改时间)+类别行。
+
+        用于判断数据集是否在生成 data.yaml 之后又发生了增删改，从而决定是否需重建。
+        边增量采集/标注边训练时，保证训练始终用的是最新图数与标注，而不是旧缓存。"""
+        import hashlib
+        cur = self.pm.current
+        if not cur:
+            return ""
+        cat = []
+        for sub in (self.pm.images_dir(), self.pm.labels_dir()):
+            rows = []
+            if sub and os.path.isdir(sub):
+                try:
+                    for e in sorted(os.scandir(sub), key=lambda x: x.name):
+                        if e.is_file():
+                            st = e.stat()
+                            rows.append("%s|%d|%d" % (e.name, st.st_size, int(st.st_mtime)))
+                except Exception:
+                    pass
+            cat.append(";".join(rows))
+        cp = self.pm.classes_path()
+        try:
+            cat.append(open(cp, encoding="utf-8", errors="ignore").read())
+        except Exception:
+            cat.append("")
+        return hashlib.md5("\x1f".join(cat).encode("utf-8", "ignore")).hexdigest()
+
+    def _remember_dataset_sig(self, val=None):
+        """把当前数据集指纹持久化，供 _ensure_current_data_yaml 判断是否需要重建 data.yaml。
+        val 也一并记录：改验证集比例（如训练页 tr_val）会与旧记录不一致，从而触发重建。"""
+        cur = self.pm.current
+        if not cur:
+            return
+        if val is None:
+            try:
+                val = float(self.ds_val.value())
+            except Exception:
+                val = None
+        try:
+            base.save_json(os.path.join(cur, "data_state.json"),
+                           {"sig": self._dataset_signature(), "val": val})
+        except Exception:
+            pass
+
+    @staticmethod
+    def _read_data_state(cur):
+        try:
+            return base.load_json(os.path.join(cur, "data_state.json"), {}) or {}
+        except Exception:
+            return {}
+
+    def _ensure_current_data_yaml(self, silent=False, val=None):
+        """确保当前数据集已就绪供训练：data.yaml 存在且数据集内容未变化 → 直接复用；
+        内容有增删改 → 就地重建（含 train/val 划分），保证增量标注后训练实时更新；
+        不满足则返回 ''。silent=True 用于切页时的静默触发，失败不强弹窗。
+        val：验证集比例（0~1）。传参则以该比例重建/校验划分；缺省用当前数据集默认。"""
         cur = self.pm.current
         if not cur or not os.path.isdir(cur):
             return ""
         y = os.path.join(cur, "data.yaml")
-        if os.path.isfile(y):
+        sig = self._dataset_signature()
+        state = self._read_data_state(cur)
+        cached_sig = state.get("sig", "")
+        # 目标验证集比例：显式传入优先；否则沿用之前记录；都无则取当前数据集控件值
+        if val is None:
+            val = (state.get("val") if state.get("val") is not None
+                   else (float(self.ds_val.value()) if hasattr(self, "ds_val") else 0.2))
+        # 已生成且指纹未变 且 划分比例一致 → 复用缓存；否则重建，避免用旧图数/旧划分训练
+        if (os.path.isfile(y) and sig and cached_sig == sig
+                and abs(float(state.get("val") if state.get("val") is not None else -1) - float(val)) < 1e-6):
             return y
         try:
             n_img, n_lab = self.pm.image_status() if hasattr(self.pm, "image_status") else (0, 0)
@@ -848,12 +923,6 @@ class MainWindow(QMainWindow):
                 return ""
         except Exception:
             return ""
-        val = 0.2
-        try:
-            if hasattr(self, "ds_val"):
-                val = float(self.ds_val.value())
-        except Exception:
-            pass
         import subprocess
         args = [base.ENV_PYTHON, base.script("data_factory.py"),
                 "--images", self.pm.images_dir(),
@@ -864,6 +933,7 @@ class MainWindow(QMainWindow):
             r = subprocess.run(args, capture_output=True, text=True,
                                encoding="utf-8", errors="replace", timeout=600)
             if r.returncode == 0 and os.path.isfile(y):
+                self._remember_dataset_sig(val)
                 return y
             if not silent:
                 tail = [ln for ln in (r.stdout or "").splitlines() if ln.strip()]
@@ -951,6 +1021,25 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
+    def _rm_dataset_dir(self, cur):
+        """物理删除整个数据集目录并校验：彻底删掉返回 (True, [])；
+        有文件被占用删不掉则返回 (False, 残留文件名列表)，绝不静默留残。"""
+        import shutil as _sh
+        for _ in range(3):
+            if not os.path.exists(cur):
+                return True, []
+            try:
+                _sh.rmtree(cur)
+            except Exception:
+                pass
+        if not os.path.exists(cur):
+            return True, []
+        left = []
+        for r, _, fs in os.walk(cur):
+            for f in fs:
+                left.append(os.path.relpath(os.path.join(r, f), cur))
+        return False, left[:20]
+
     def _delete_current_dataset(self):
         """删除当前活动数据集目录（图片/类名/标注一并删除），并清空当前态。"""
         cur = self.pm.current
@@ -963,11 +1052,25 @@ class MainWindow(QMainWindow):
                 "确定删除当前数据集「%s」？\n其中的图片、类名、标注将一并删除，不可撤销！" % base_name,
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
             return
+        # 1) 先释放可能占用数据集内文件的界面句柄（采集预览/标注画布），
+        #    避免 Windows 下图片被占用导致目录删不掉、旧数据悄悄残留
         try:
-            import shutil as _sh
-            _sh.rmtree(cur, ignore_errors=True)
-        except Exception as e:
-            QMessageBox.warning(self, "删除失败", "未能完全删除：%s" % e)
+            self.cap_loaded = ""
+            self.cap_preview.clear()
+            self.lb_cap_name.setText("暂无图片")
+        except Exception:
+            pass
+        try:
+            if hasattr(self, "ann_canvas"):
+                self.ann_canvas.clear()
+                self._ann_load_list()
+        except Exception:
+            pass
+        self.refresh_capture_images()
+        self.refresh_project_header()
+
+        # 2) 物理删除整个数据集目录（images/labels/train/val/data.yaml/classes.txt 等全部），并校验彻底移除
+        ok, left = self._rm_dataset_dir(cur)
         self.pm.current = ""
         self.pm.save_state()
         self.refresh_project_header()
@@ -975,19 +1078,15 @@ class MainWindow(QMainWindow):
             self._refresh_classes()
         except Exception:
             pass
-        # 清除采集预览与列表、标注图片列表，确保删除后界面无残留
-        self.cap_loaded = ""
-        try:
-            self.cap_preview.clear()
-            self.lb_cap_name.setText("暂无图片")
-        except Exception:
-            pass
-        self.refresh_capture_images()
-        try:
-            self._ann_load_list()
-        except Exception:
-            pass
-        self.statusBar().showMessage("已删除数据集：%s" % base_name)
+        if ok:
+            self.statusBar().showMessage("已删除数据集：%s（目录已彻底移除，无残留）" % base_name)
+        else:
+            self.statusBar().showMessage(
+                "⚠ 数据集「%s」仅部分删除，以下仍被占用未删：%s" % (base_name, "、".join(left[:8])))
+            QMessageBox.warning(
+                self, "仅部分删除",
+                "数据集「%s」目录未能完全删除，以下文件/目录可能正被占用：\n%s\n\n"
+                "请关闭正在预览/标注该数据集的窗口后重试删除。" % (base_name, "\n".join(left[:15])))
 
     def _pick_dir_into(self, le):
         p = QFileDialog.getExistingDirectory(self, "选择目录")
@@ -1531,7 +1630,11 @@ class MainWindow(QMainWindow):
     def _adb_cap_stop(self):
         w = getattr(self, "_adb_cap_worker", None)
         if w and w.isRunning():
+            # terminate() 会真正杀死 adb_engine 子进程（而非仅中断 QThread），
+            # 否则子进程的 --loop N 循环在显示停止后仍会截满剩余次数。
             w.terminate()
+            w.wait(3000)
+            self._adb_cap_worker = None
             self._append_log(self.cap_log, "⏹ 已停止真机截屏")
         else:
             self._append_log(self.cap_log, "当前没有正在运行的真机截屏")
@@ -1618,6 +1721,10 @@ class MainWindow(QMainWindow):
     def _stop_capture(self):
         self._cap_timer.stop()
         self.ck_fire.setChecked(False)
+        # 立即杀掉正在执行的那一张截图子进程，避免停止后仍把剩余采集跑完
+        if self._cap_worker is not None and self._cap_worker.isRunning():
+            self._cap_worker.terminate()
+            self._cap_worker.wait(3000)
         self._append_log(self.cap_log, "■ 已停止")
 
     def _import_images(self):
@@ -2768,7 +2875,8 @@ class MainWindow(QMainWindow):
                 "--out", out, "--val", str(self.ds_val.value()),
                 "--labels", self.pm.labels_dir()]
         self._run_async("data_factory.py", args, self.aa_log,
-                        on_done=lambda: self.refresh_project_header())
+                        on_done=lambda: (self.refresh_project_header(),
+                                         self._remember_dataset_sig()))
 
     # ============================================================
     # 页面 3：训练
@@ -2829,6 +2937,48 @@ class MainWindow(QMainWindow):
         self.tr_ep, self.tr_batch = p_ep, p_batch
         self.tr_imgsz, self.tr_dev, self.tr_workers = p_imgsz, p_dev, p_wk
 
+        # 验证集比例（训练前按此就地重新划分当前数据集，增量/改比例自动生效）
+        p_val = QDoubleSpinBox(); p_val.setRange(0.05, 0.9); p_val.setSingleStep(0.05)
+        p_val.setValue(0.2); p_val.setDecimals(2)
+        p_val.setToolTip("训练/验证按此比例从当前数据集切分；该值变化会触发 data.yaml 重建")
+        form.addRow("验证集比例:", p_val)
+        self.tr_val = p_val
+
+        # ---- 数据增强高级参数：默认收起，避免新手误调（勾选复选框才展开并生效）----
+        ck_aug = QCheckBox("数据增强（高级）")
+        ck_aug.setToolTip("勾选后展开各项增强参数；默认使用 ultralytics 推荐值，通常无需修改")
+        form.addRow("", ck_aug)
+        self.tr_ck_aug = ck_aug
+
+        aug_container = QWidget()
+        augf = QFormLayout(aug_container)
+        augf.setContentsMargins(0, 0, 0, 0)
+        augf.setHorizontalSpacing(8); augf.setVerticalSpacing(6)
+        augf.setLabelAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.tr_sc = p_scale = QDoubleSpinBox(); p_scale.setRange(0, 2); p_scale.setSingleStep(0.05); p_scale.setValue(0.5); p_scale.setDecimals(3)
+        augf.addRow("缩放 scale:", p_scale)
+        self.tr_mov = p_trans = QDoubleSpinBox(); p_trans.setRange(0, 1); p_trans.setSingleStep(0.05); p_trans.setValue(0.1); p_trans.setDecimals(3)
+        augf.addRow("平移 translate:", p_trans)
+        self.tr_deg = p_deg = QDoubleSpinBox(); p_deg.setRange(0, 180); p_deg.setSingleStep(5); p_deg.setValue(0); p_deg.setDecimals(1)
+        augf.addRow("旋转 degrees:", p_deg)
+        self.tr_fliplr = p_fl = QDoubleSpinBox(); p_fl.setRange(0, 1); p_fl.setSingleStep(0.05); p_fl.setValue(0.5); p_fl.setDecimals(2)
+        augf.addRow("水平翻转:", p_fl)
+        self.tr_flipud = p_fu = QDoubleSpinBox(); p_fu.setRange(0, 1); p_fu.setSingleStep(0.05); p_fu.setValue(0.0); p_fu.setDecimals(2)
+        augf.addRow("垂直翻转:", p_fu)
+        self.tr_hsvh = p_h1 = QDoubleSpinBox(); p_h1.setRange(0, 0.5); p_h1.setSingleStep(0.005); p_h1.setValue(0.015); p_h1.setDecimals(3)
+        augf.addRow("色相 hsv_h:", p_h1)
+        self.tr_hsvs = p_h2 = QDoubleSpinBox(); p_h2.setRange(0, 1); p_h2.setSingleStep(0.05); p_h2.setValue(0.7); p_h2.setDecimals(2)
+        augf.addRow("饱和度 hsv_s:", p_h2)
+        self.tr_hsvv = p_h3 = QDoubleSpinBox(); p_h3.setRange(0, 1); p_h3.setSingleStep(0.05); p_h3.setValue(0.4); p_h3.setDecimals(2)
+        augf.addRow("亮度 hsv_v:", p_h3)
+        self.tr_mosaic = p_mo = QDoubleSpinBox(); p_mo.setRange(0, 1); p_mo.setSingleStep(0.05); p_mo.setValue(1.0); p_mo.setDecimals(2)
+        augf.addRow("马赛克:", p_mo)
+        self.tr_mixup = p_mx = QDoubleSpinBox(); p_mx.setRange(0, 1); p_mx.setSingleStep(0.05); p_mx.setValue(0.0); p_mx.setDecimals(2)
+        augf.addRow("MixUp 混合:", p_mx)
+        aug_container.setVisible(False)
+        form.addRow("", aug_container)
+        ck_aug.toggled.connect(lambda on: aug_container.setVisible(on))
+
         # 训练后导出 + 续训
         self.tr_export = QComboBox()
         self.tr_export.addItems(["不导出", "ncnn", "onnx"]); self.tr_export.setCurrentText("ncnn")
@@ -2855,6 +3005,29 @@ class MainWindow(QMainWindow):
         form.addRow(tip)
 
         ll.addWidget(card_tr)
+
+        # ---- 推送到设备（zip 包 adb push 到手机/模拟器 Download）----
+        card_push = _card("推送模型到设备")
+        pf = QFormLayout(); card_push.lay.addLayout(pf)
+        pf.setHorizontalSpacing(8); pf.setVerticalSpacing(8)
+        pf.setLabelAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.tr_pdev = QComboBox(); self.tr_pdev.setMaximumWidth(230)
+        pdev_row = QHBoxLayout(); pdev_row.setSpacing(6)
+        self.tr_pre = _btn("刷新"); self.tr_pre.clicked.connect(self._tr_push_refresh)
+        self.tr_pre.setProperty("compact", "1")
+        pdev_row.addWidget(self.tr_pdev, 1); pdev_row.addWidget(self.tr_pre)
+        pf.addRow("目标设备:", pdev_row)
+        self.tr_zip = QLineEdit(); self.tr_zip.setMaximumWidth(230)
+        self.tr_zip.setPlaceholderText("选择需要推送的 ncnn zip 包")
+        zrow = QHBoxLayout(); zrow.setSpacing(6)
+        bz = _btn("浏览…"); bz.clicked.connect(lambda: self._pick_file_into(self.tr_zip, "ncnn 模型包 (*.zip)"))
+        zrow.addWidget(self.tr_zip, 1); zrow.addWidget(bz)
+        pf.addRow("模型 zip:", zrow)
+        self.btn_tr_push = _btn("推送到设备", primary=True)
+        self.btn_tr_push.clicked.connect(self._tr_push_zip)
+        pf.addRow(self.btn_tr_push)
+        ll.addWidget(card_push)
+
         ll.addStretch(1)
         left_sc = _wrap_scroll(left, min_w=320)
 
@@ -2953,8 +3126,8 @@ class MainWindow(QMainWindow):
         return "auto" if t == "自动检测" else t
 
     def _tr_run(self):
-        # 自动采用/就地生成为当前数据集的 data.yaml；未就绪则提示
-        data = self._ensure_current_data_yaml(silent=True)
+        # 自动采用/就地生成为当前数据集的 data.yaml（用训练页设置的验证集比例）；未就绪则提示
+        data = self._ensure_current_data_yaml(silent=True, val=self.tr_val.value())
         if not data:
             QMessageBox.information(
                 self, "提示",
@@ -2970,11 +3143,17 @@ class MainWindow(QMainWindow):
         except OSError:
             pass
         self._tr_stopfile = stopfile
+        # 数据增强参数（GUI 显式传入 → train_engine 传给 ultralytics）
+        aug_args = ["--hsv-h", str(self.tr_hsvh.value()), "--hsv-s", str(self.tr_hsvs.value()),
+                    "--hsv-v", str(self.tr_hsvv.value()), "--degrees", str(self.tr_deg.value()),
+                    "--translate", str(self.tr_mov.value()), "--scale", str(self.tr_sc.value()),
+                    "--fliplr", str(self.tr_fliplr.value()), "--flipud", str(self.tr_flipud.value()),
+                    "--mosaic", str(self.tr_mosaic.value()), "--mixup", str(self.tr_mixup.value())]
         args = ["--data", data, "--out", out,
                 "--epochs", str(self.tr_ep.value()), "--batch", str(self.tr_batch.value()),
                 "--imgsz", self.tr_imgsz.currentText(), "--device", self._dev_arg(),
                 "--workers", str(self.tr_workers.value()),
-                "--name", "train", "--stopfile", stopfile]
+                "--name", "train", "--stopfile", stopfile] + aug_args
         if self.ck_resume.isChecked():
             args += ["--resume", "auto"]
         else:
@@ -3026,6 +3205,82 @@ class MainWindow(QMainWindow):
             return
         self.btn_tr_stop.setEnabled(False)  # 防重复点击
         self._append_log(self.tr_log, "⏹ 已请求停止训练：将在当前轮次跑完后自动停止并保存 best.pt …")
+
+    # ---- 推送 ncnn zip 包到设备（adb push 到 /sdcard/Download）----
+    def _tr_push_refresh(self):
+        devs = base.list_devices()
+        self.tr_pdev.clear()
+        if not devs:
+            self.tr_pdev.addItem("未检测到设备")
+            self._append_log(self.tr_log, "[推送] 未检测到已连接设备：请连接手机/模拟器并开启 USB 调试后刷新。")
+            return
+        for serial, model in devs:
+            self.tr_pdev.addItem("%s (%s)" % (model or "未知设备", serial), serial)
+        prev = getattr(self, "_adb_serial", "") or ""
+        if prev:
+            idx = self.tr_pdev.findData(prev)
+            if idx >= 0:
+                self.tr_pdev.setCurrentIndex(idx)
+        self._append_log(self.tr_log, "[推送] 检测到 %d 台设备" % len(devs))
+
+    def _tr_push_zip(self):
+        zpath = (self.tr_zip.text() or "").strip()
+        if not zpath or not os.path.isfile(zpath):
+            # 自动定位最近训练导出的 *_ncnn.zip，免去手动浏览
+            hits = sorted(glob.glob(os.path.join(base.WORKSPACE_MODELS, "**", "*_ncnn.zip"), recursive=True),
+                          key=os.path.getmtime)
+            if hits:
+                zpath = hits[-1]
+                self.tr_zip.setText(zpath)
+                self._append_log(self.tr_log, "[推送] 自动选用最近导出的模型包：%s" % os.path.basename(zpath))
+        if not zpath or not os.path.isfile(zpath):
+            QMessageBox.information(self, "提示",
+                                    "未找到 ncnn 模型 zip。请先训练并选择「ncnn」导出，再点「浏览…」选择 zip，或直接输入路径。")
+            return
+        if self.tr_pdev.count() == 0 or self.tr_pdev.currentData() in (None, ""):
+            self._tr_push_refresh()
+        dev = self.tr_pdev.currentData() or getattr(self, "_adb_serial", "")
+        if not dev:
+            QMessageBox.information(self, "提示", "请先连接设备并点「刷新」选择目标设备。")
+            return
+        adb = base.find_adb()
+        if not adb:
+            QMessageBox.information(self, "提示", "未找到 adb，无法推送。")
+            return
+        remote = "/sdcard/Download/" + os.path.basename(zpath)
+        self._append_log(self.tr_log, "▶ 推送 %s → %s（设备 %s）" % (os.path.basename(zpath), remote, dev))
+        self.btn_tr_push.setEnabled(False)
+        self.btn_tr_push.setText("推送中…")
+
+        class _Push(QThread):
+            fin = Signal(str)  # '' 成功，否则错误信息
+
+            def run(self):
+                try:
+                    r = subprocess.run([adb, "-s", dev, "push", zpath, remote],
+                                       capture_output=True, text=True,
+                                       encoding="utf-8", errors="replace", timeout=600)
+                    if r.returncode == 0:
+                        self.fin.emit("")
+                    else:
+                        tail = [ln for ln in (r.stderr or r.stdout or "").splitlines() if ln.strip()]
+                        self.fin.emit(tail[-1] if tail else "exit %s" % r.returncode)
+                except Exception as e:
+                    self.fin.emit(str(e))
+
+        def _done(msg):
+            self.btn_tr_push.setEnabled(True)
+            self.btn_tr_push.setText("推送到设备")
+            if not msg:
+                self._append_log(self.tr_log, "✔ 已推送 %s（设备可到相册/Download 查看并及时更新模型）" % os.path.basename(zpath))
+                QMessageBox.information(self, "推送成功", "模型包已推送到设备：\n%s\n\n路径：%s" % (dev, remote))
+            else:
+                self._append_log(self.tr_log, "[推送] 失败：%s" % msg)
+                QMessageBox.warning(self, "推送失败", "推送失败：%s" % msg)
+
+        self._tr_push = _Push()
+        self._tr_push.fin.connect(_done)
+        self._tr_push.start()
 
     def _after_train_finish(self):
         self._refresh_all_models()

@@ -95,6 +95,20 @@ def main(argv=None):
     ap.add_argument("--name", default="train", help="本次运行目录名")
     ap.add_argument("--resume", default="", help="续训：上一次训练工程目录 或 'auto'")
     ap.add_argument("--stopfile", default="", help="停止信号文件：存在时在当前轮结束后停止并保存模型")
+    # ---- 数据增强（可覆盖 ultralytics 默认；缺省 None=用 ultralytics 内置默认值）----
+    ap.add_argument("--hsv-h", type=float, default=None)
+    ap.add_argument("--hsv-s", type=float, default=None)
+    ap.add_argument("--hsv-v", type=float, default=None)
+    ap.add_argument("--degrees", type=float, default=None, help="旋转（度）")
+    ap.add_argument("--translate", type=float, default=None, help="平移比例")
+    ap.add_argument("--scale", type=float, default=None, help="缩放比例")
+    ap.add_argument("--shear", type=float, default=None, help="剪切（度）")
+    ap.add_argument("--perspective", type=float, default=None, help="透视畸变")
+    ap.add_argument("--flipud", type=float, default=None, help="垂直翻转概率")
+    ap.add_argument("--fliplr", type=float, default=None, help="水平翻转概率")
+    ap.add_argument("--mosaic", type=float, default=None, help="马赛克增强概率")
+    ap.add_argument("--mixup", type=float, default=None, help="MixUp 混合比例")
+    ap.add_argument("--close-mosaic", type=int, default=None, help="结束前 N 轮关闭 mosaic")
     a = ap.parse_args(argv)
 
     os.environ["YOLO_OFFLINE"] = "1"
@@ -138,6 +152,17 @@ def main(argv=None):
     # device=auto → 交给 ultralytics 自动选择（有 GPU 用 GPU，否则 CPU）
     dev = "" if a.device in ("auto", "自动检测") else a.device
 
+    # 数据增强：仅收集 GUI 显式传入的非 None 项，其余用 ultralytics 内置默认，避免强改默认行为。
+    aug = {}
+    for cli, key in [("hsv_h", "hsv_h"), ("hsv_s", "hsv_s"), ("hsv_v", "hsv_v"),
+                     ("degrees", "degrees"), ("translate", "translate"), ("scale", "scale"),
+                     ("shear", "shear"), ("perspective", "perspective"), ("flipud", "flipud"),
+                     ("fliplr", "fliplr"), ("mosaic", "mosaic"), ("mixup", "mixup"),
+                     ("close_mosaic", "close_mosaic")]:
+        v = getattr(a, cli, None)
+        if v is not None:
+            aug[key] = v
+
     # 续训：优先用已训练工程里的 last.pt/best.pt
     resume_pt = None
     if a.resume and a.resume not in ("auto", "0", "False", "none", "None"):
@@ -163,7 +188,7 @@ def main(argv=None):
         result = model.train(
             data=a.data, epochs=a.epochs, imgsz=a.imgsz, batch=a.batch,
             device=dev, project=a.out, name=a.name, exist_ok=True,
-            resume=True, plots=False, verbose=True, val=True, workers=a.workers)
+            resume=True, plots=False, verbose=True, val=True, workers=a.workers, **aug)
     else:
         if not a.weights:
             log("[错误] 未续训时必须提供 --weights（基础权重）")
@@ -181,7 +206,7 @@ def main(argv=None):
         result = model.train(
             data=a.data, epochs=a.epochs, imgsz=a.imgsz, batch=a.batch,
             device=dev, project=a.out, name=a.name, exist_ok=True,
-            plots=False, verbose=True, save=True, val=True, workers=a.workers)
+            plots=False, verbose=True, save=True, val=True, workers=a.workers, **aug)
 
     # 清理停止信号文件，避免残留影响下次训练
     if stopfile and os.path.exists(stopfile):

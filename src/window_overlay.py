@@ -20,7 +20,7 @@ import threading
 import time
 from ctypes import wintypes, windll
 
-from PySide6.QtCore import QObject, QThread, Qt, Signal, QRectF
+from PySide6.QtCore import QObject, QThread, Qt, Signal, QRectF, QTimer
 from PySide6.QtGui import QPainter, QPen, QColor, QImage
 from PySide6.QtWidgets import (QDialog, QLabel, QListWidget, QListWidgetItem,
                              QPushButton, QVBoxLayout, QWidget)
@@ -61,6 +61,26 @@ user32.GetDC.argtypes = [wintypes.HWND]
 gdi32.BitBlt.restype = wintypes.BOOL
 gdi32.BitBlt.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
                          wintypes.HDC, ctypes.c_int, ctypes.c_int, wintypes.DWORD]
+# Z 序跟随：把悬浮窗挂到目标窗口正上方（不穿透其他窗口，也主动避开自身窗口）
+user32.SetWindowPos.restype = wintypes.BOOL
+user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                                ctypes.c_int, ctypes.c_int, ctypes.c_uint]
+user32.GetWindowLongW.restype = ctypes.c_long
+user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.SetWindowLongW.restype = ctypes.c_long
+user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_long]
+user32.GetForegroundWindow.restype = wintypes.HWND
+user32.GetForegroundWindow.argtypes = []
+user32.GetWindow.restype = wintypes.HWND
+user32.GetWindow.argtypes = [wintypes.HWND, ctypes.c_uint]
+GWL_EXSTYLE = -20
+WS_EX_TOOLWINDOW = 0x00000080
+SWP_NOACTIVATE = 0x0010
+SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
+HWND_TOP = 0     # Z 序：非置顶窗口顶部（前台目标时把浮窗抬上来）
+HWND_BOTTOM = 1  # Z 序：所有窗口之下（切走时沉到底被盖，不穿透）
+GW_HWNDPREV = 3  # GetWindow：取当前 Z 序中紧邻其上方的窗口
 # 进程归属判定（用于跳过"本工具自身窗口"的采集）
 # 注意：GetWindowThreadProcessId 需两个参数(HWND, 输出PID指针)，返回线程ID而非PID；
 # 单参数/拿返回值当PID 都会写栈上垃圾地址引发原生崩溃。
@@ -83,6 +103,13 @@ def owns_window(hwnd):
 class RECT(ctypes.Structure):
     _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
                 ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+
+# 客户区几何原型必须晚于 RECT 定义（ctypes.POINTER(RECT) 需要 RECT 已存在）
+user32.GetClientRect.restype = wintypes.BOOL
+user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(RECT)]
+user32.ClientToScreen.restype = wintypes.BOOL
+user32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
 
 
 class BITMAPINFOHEADER(ctypes.Structure):
@@ -134,6 +161,23 @@ def window_rect(hwnd):
     return r.left, r.top, r.right - r.left, r.bottom - r.top
 
 
+def client_geom(hwnd):
+    """目标窗口客户区在屏幕上的几何 (x, y, w, h)。不合法返回 None。
+
+    只贴合窗口的"画面内容"矩形（不含标题栏/边框），让悬浮窗画框只在游戏画面内。"""
+    hw = wintypes.HWND(hwnd)
+    r = RECT()
+    if not user32.GetClientRect(hw, ctypes.byref(r)):
+        return None
+    w, h = r.right - r.left, r.bottom - r.top
+    if w <= 0 or h <= 0:
+        return None
+    pt = wintypes.POINT(0, 0)
+    if not user32.ClientToScreen(hw, ctypes.byref(pt)):
+        return None
+    return pt.x, pt.y, w, h
+
+
 def _read_dib(hdc, hbmp, w, h):
     """把 GDI 位图读成 32bpp QImage。返回 (原始buf, QImage)；失败返回 None。"""
     bmi = BITMAPINFOHEADER()
@@ -152,18 +196,6 @@ def _read_dib(hdc, hbmp, w, h):
     # DIB 32bpp 字节序 [B][G][R][A]，与 Qt Format_RGB32(0xffRRGGBB, 忽略A)一一相符。
     qimg = QImage(memoryview(buf), w, h, stride, QImage.Format.Format_RGB32).copy()
     return buf, qimg
-
-
-def _is_black(buf):
-    """PrintWindow 对 GPU 硬渲染窗口可能返回全 0 黑图；采样判定需回退到屏幕 BitBlt。"""
-    n = len(buf)
-    if n == 0:
-        return True
-    step = max(1, n // 1024)
-    for i in range(0, n, step):
-        if buf[i] != 0:
-            return False
-    return True
 
 
 def _capture_bitblt(x, y, w, h):
@@ -193,50 +225,55 @@ def _capture_bitblt(x, y, w, h):
         user32.ReleaseDC(None, sdc)
 
 
-def capture_window(hwnd):
-    """抓取指定窗口。PrintWindow 优先（被遮挡也生效）；对 GPU 硬渲染窗口返回全黑时
-    回退到从整屏 BitBlt（此时要求窗口在屏幕上可见）。返回 (QImage, (x,y,w,h) 屏幕坐标)。"""
-    # 本工具自身窗口由 Qt6 GPU(RHI/D3D11) 合成渲染，PrintWindow 会与原 D3D 设备冲突
-    # 导致原生崩溃（闪退）。防御性直接跳过，返回失败即可。
-    if owns_window(hwnd):
-        return None, None
-    x, y, w, h = window_rect(hwnd)
-    if w <= 0 or h <= 0 or w > 8192 or h > 8192:
-        return None, None
-    hw = wintypes.HWND(hwnd)
-    hwndDC = user32.GetWindowDC(hw)
-    if not hwndDC:
-        return None, None
-    hmemDC = gdi32.CreateCompatibleDC(hwndDC)
-    hbmp = gdi32.CreateCompatibleBitmap(hwndDC, w, h)
-    if not hmemDC or not hbmp:
+def _capture_client(hw, w, h):
+    """客户区 DC 抓取：GetDC(hwnd) 返回客户区 DC，BitBlt 直接得到画面内容。
+    快速、天然只含"画面区域"（不含标题栏/边框），是理想的窗口画面采集方式。
+    若窗口被遮挡只取可见内容；GPU 渲染的 DWM 窗口也不会像 PrintWindow 那样返回黑图。"""
+    cdc = user32.GetDC(hw)
+    if not cdc:
+        return None
+    hmemDC = gdi32.CreateCompatibleDC(cdc)
+    hbmp = gdi32.CreateCompatibleBitmap(cdc, w, h)
+    old = None
+    try:
+        if not hmemDC or not hbmp:
+            return None
+        old = gdi32.SelectObject(hmemDC, hbmp)
+        if not gdi32.BitBlt(hmemDC, 0, 0, w, h, cdc, 0, 0, 0x00CC0020):  # SRCCOPY
+            return None
+        gdi32.GdiFlush()
+        res = _read_dib(hmemDC, hbmp, w, h)
+        return res[1] if res else None
+    finally:
+        if old:
+            gdi32.SelectObject(hmemDC, old)
         if hbmp:
             gdi32.DeleteObject(hbmp)
         if hmemDC:
             gdi32.DeleteDC(hmemDC)
-        user32.ReleaseDC(hw, hwndDC)
+        user32.ReleaseDC(hw, cdc)
+
+
+def capture_window(hwnd):
+    """抓取指定窗口的客户区画面。返回 (QImage, (x,y,w,h) 客户区屏幕坐标)。
+
+    悬浮窗几何与截图都基于客户区，保证检测框只画在目标窗口画面内、不含标题栏；
+    客户区 DC 抓取为主，失败时从整屏 BitBlt 该客户区矩形兜底。"""
+    if owns_window(hwnd):
         return None, None
-    old = gdi32.SelectObject(hmemDC, hbmp)
-    qimg = None
-    try:
-        if not user32.PrintWindow(hw, hmemDC, 2):
-            user32.PrintWindow(hw, hmemDC, 0)
-        gdi32.GdiFlush()
-        res = _read_dib(hmemDC, hbmp, w, h)
-        if res:
-            buf, qimg = res
-            if _is_black(buf):
-                qimg = None  # 全黑 → 走屏幕 BitBlt 兜底
-    finally:
-        gdi32.SelectObject(hmemDC, old)
-        gdi32.DeleteObject(hbmp)
-        gdi32.DeleteDC(hmemDC)
-        user32.ReleaseDC(hw, hwndDC)
+    geom = client_geom(hwnd)
+    if not geom:
+        return None, None
+    x, y, w, h = geom
+    if w <= 0 or h <= 0 or w > 8192 or h > 8192:
+        return None, None
+    hw = wintypes.HWND(hwnd)
+    qimg = _capture_client(hw, w, h)
     if qimg is None:
         qimg = _capture_bitblt(x, y, w, h)
     if qimg is None:
         return None, None
-    return qimg, (x, y, w, h)
+    return qimg, geom
 
 
 # ---------------- 悬浮窗 ----------------
@@ -247,15 +284,23 @@ _CLS_COLORS = ["#ff3b6b", "#3bd1ff", "#ffe63d", "#3dff8a", "#ff8a3d", "#c33dff",
 class OverlayWidget(QWidget):
     def __init__(self):
         super().__init__(None)
+        # 不加 WindowStaysOnTopHint：强置顶会让检测框穿透到所有窗口最上层，
+        # 遮挡其他应用。改为由控制器用 SetWindowPos 把本浮窗挂到目标窗口正上方，
+        # 目标窗口被遮挡时本窗也随 Z 序被盖住，实现"只在选中窗口上绘制"。
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint
-                            | Qt.WindowType.WindowStaysOnTopHint
                             | Qt.WindowType.Tool
                             | Qt.WindowType.BypassWindowManagerHint)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        # 去掉任务栏图标（Tool 已带）并隐藏 Alt+Tab 条目，避免悬浮窗出现在切换器里
+        try:
+            self.setWindowFlag(Qt.WindowType.WindowDoesNotAcceptFocus)
+        except Exception:
+            pass
         self._boxes = []
         self._names = {}
+        self._target = None   # 绑定的目标窗口 hwnd（用于 Z 序跟随）
 
     def set_names(self, names):
         self._names = names or {}
@@ -313,11 +358,23 @@ class EngineProc:
         st = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         self.proc = subprocess.Popen(
             [env_py, "-u", engine_path,
-             "--weights", weights, "--conf", str(conf), "--imgsz", str(imgsz)],
+             "--weights", weights, "--conf", str(conf), "--imgsz", str(imgsz),
+             "--device", "auto"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             text=True, bufsize=1, encoding="utf-8", errors="replace", creationflags=st)
         self._lock = threading.Lock()
-        time.sleep(2.0)  # 给模型加载留时间
+        # 引擎加载模型后会先写一行 {"meta":true,"names":{...}}，读它取真实类名。
+        # readline 会阻塞到引擎就绪，天然替代原来的固定等待。
+        self.names = {}
+        try:
+            line = self.proc.stdout.readline()
+            d = json.loads(line)
+            if d.get("meta"):
+                n = d.get("names") or {}
+                self.names = {int(k): v for k, v in n.items()}
+        except Exception:
+            pass
+        time.sleep(0.3)  # 余量，等待稳定
 
     def predict(self, img_path, max_frames=3, timeout=25):
         """喂一帧，最多收 max_frames 行：跳过空行/非 JSON 噪声，返回 JSON dict。"""
@@ -367,7 +424,8 @@ class _OverlayWorker(QThread):
     log = Signal(str)
     runEnded = Signal(str)                # 结束原因：user/window/error
 
-    def __init__(self, hwnd, eng, interval, single=False, save_path=None, names=None):
+    def __init__(self, hwnd, eng, interval, single=False, save_path=None,
+                 names=None, detect_size=640):
         super().__init__()
         self.hwnd = hwnd
         self.eng = eng
@@ -375,6 +433,7 @@ class _OverlayWorker(QThread):
         self.single = single
         self.save_path = save_path
         self._names = names or {}
+        self.detect_size = detect_size
         self._stop = threading.Event()
 
     def requestStop(self):
@@ -393,7 +452,18 @@ class _OverlayWorker(QThread):
                 self.log.emit("截图失败：%s" % e)
                 self.runEnded.emit("error")
                 return
-            if not qimg.save(tmp):
+            # 关键提速：先把大图缩放到检测尺寸再存 PNG。否则整张客户区 PNG 每帧
+            # 编解码+磁盘 IO 要几十上百 ms（比推理还慢），GPU 也救不了。
+            ow, oh = qimg.width(), qimg.height()
+            T = self.detect_size
+            if max(ow, oh) > T:
+                r = T / float(max(ow, oh))
+                tw, th = max(1, int(round(ow * r))), max(1, int(round(oh * r)))
+                small = qimg.scaled(tw, th, Qt.AspectRatioMode.IgnoreAspectRatio,
+                                    Qt.TransformationMode.FastTransformation)
+            else:
+                small, tw, th = qimg, ow, oh
+            if not small.save(tmp):
                 time.sleep(self.interval)
                 continue
             try:
@@ -404,16 +474,24 @@ class _OverlayWorker(QThread):
                 continue
             if not res.get("ok"):
                 self.log.emit("推理：%s" % res.get("err"))
-                time.sleep(self.interval)
+                time.sleep(0.03)
                 continue
-            self.boxesReady.emit(res.get("boxes", []), geom)
+            # 把缩放后的框坐标反算回原图尺寸，保证悬浮窗/单次保存都画在正确位置
+            rows = res.get("boxes", [])
+            if rows and (tw != ow or th != oh):
+                sx, sy = ow / float(tw), oh / float(th)
+                rows = [[int(c), conf,
+                         x1 * sx, y1 * sy, x2 * sx, y2 * sy]
+                        for (c, conf, x1, y1, x2, y2) in rows]
+            self.boxesReady.emit(rows, geom)
             if self.single:
-                _draw_boxes(qimg, res.get("boxes", []), self._names)
+                _draw_boxes(qimg, rows, self._names)
                 if self.save_path:
                     qimg.save(self.save_path, "PNG")
                 self.runEnded.emit("single")
                 return
-            time.sleep(self.interval)
+            # 连续模式不再额外 sleep(interval)：推理本身已经是最耗时的节拍，
+            # 去掉人为延时，帧率直接压到"推理速度上限"，小框滞后随之缓解。
         self.runEnded.emit("user")
 
 
@@ -430,8 +508,58 @@ class OverlayController(QObject):
         self._worker = None
         self._eng = None
         self._done_cb = None
+        self._hwnd = None
+        # 位置跟随定时器：与"截图→推理"解耦，窗口一动悬浮窗就实时贴回客户区，
+        # 推理慢也不至于框飘在旧位置（解决"跟随太慢"）
+        self._follow = QTimer(self)
+        self._follow.setInterval(40)
+        self._follow.timeout.connect(self._follow_window)
 
-    def start(self, hwnd, interval=0.12):
+    def _follow_window(self):
+        hwnd = self._hwnd
+        if not hwnd:
+            return
+        g = client_geom(hwnd)
+        if not g:
+            return
+        pos = self.overlay.geometry()
+        if (pos.x() == g[0] and pos.y() == g[1] and pos.width() == g[2]
+                and pos.height() == g[3]):
+            # 几何未变也持续依据前台窗口刷新 Z 序：目标在前→浮窗抬顶画框，
+            # 切走→沉底被盖，实现"只在选中窗口上画、不穿透其他窗口"。
+            self._link_zorder()
+            return
+        self.overlay.setGeometry(*g)
+        if not self.overlay.isVisible():
+            self.overlay.show()
+        # 这里不 raise_（那会置顶穿透），Z 序交给 _link_zorder 统一处理
+        self._link_zorder()
+
+    def _link_zorder(self):
+        """把悬浮窗始终压在目标窗口正上方，与工具自身是否有焦点无关：
+
+        取目标窗口在当前 Z 序中紧邻其上的那层 W（GW_HWNDPREV），把悬浮窗插到
+        W 之后（即 W 之下、目标之上）。这样：
+          - 目标窗口在前面可见     → 悬浮窗正压在画面上，框正常显示；
+          - 别的窗口盖住目标、位于 W 位置 → 悬浮窗插在盖住它的窗口之下，不穿透；
+          - 工具失焦/缩小不影响     → 判定只看"目标窗口之上是谁"，不依赖前台焦点。
+
+        当作 hWndInsertAfter 的是"目标上方的窗口"，而非目标本身——若把目标当作
+        hWndInsertAfter，SetWindowPos 会把悬浮窗排到目标**之下**（被目标盖住）。"""
+        try:
+            target = int(self._hwnd or 0)
+            ovl = int(self.overlay.winId())
+            if not target:
+                return
+            # 若目标已是顶层窗口，GW_HWNDPREV 返回 0 → 直接抬到非置顶顶部
+            prev = int(user32.GetWindow(target, GW_HWNDPREV) or 0)
+            insert = int(prev) if prev else HWND_TOP
+            user32.SetWindowPos(ovl, insert, 0, 0, 0, 0,
+                                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+        except Exception:
+            pass
+
+    def start(self, hwnd, interval=0.03):
         if self._worker and self._worker.isRunning():
             return
         env_py, engine_path, weights, conf, imgsz = self._args
@@ -440,15 +568,21 @@ class OverlayController(QObject):
         except Exception as e:
             self.log.emit("推理引擎启动失败：%s" % e)
             return
+        # 用模型自身的真实类名覆盖（若引擎没给则保留 data.yaml 兜底）
+        if self._eng.names:
+            self.overlay.set_names(self._eng.names)
         self._worker = _OverlayWorker(hwnd, self._eng, interval,
-                                      names=self.overlay._names)
+                                      names=self.overlay._names,
+                                      detect_size=imgsz)
         self._worker.boxesReady.connect(self._on_boxes)
         self._worker.log.connect(self.log)
         self._worker.runEnded.connect(self._on_ended)
         self._worker.start()
+        self._hwnd = hwnd
+        self._follow.start()
         self.stateChanged.emit(True)
 
-    def start_single(self, hwnd, save_path, interval=0.12, on_done=None):
+    def start_single(self, hwnd, save_path, interval=0.03, on_done=None):
         """单次识别：窗口截图一次→推理→把框绘到图上保存，随即结束。"""
         if self._worker and self._worker.isRunning():
             return
@@ -458,24 +592,32 @@ class OverlayController(QObject):
         except Exception as e:
             self.log.emit("推理引擎启动失败：%s" % e)
             return
+        if self._eng.names:
+            self.overlay.set_names(self._eng.names)
         self._done_cb = on_done
         self._worker = _OverlayWorker(hwnd, self._eng, interval,
                                       single=True, save_path=save_path,
-                                      names=self.overlay._names)
+                                      names=self.overlay._names,
+                                      detect_size=imgsz)
         self._worker.boxesReady.connect(self._on_boxes)
         self._worker.log.connect(self.log)
         self._worker.runEnded.connect(self._on_ended)
         self._worker.start()
+        self._hwnd = hwnd
+        self._follow.start()
         self.stateChanged.emit(True)
 
     def _on_boxes(self, rows, geom):
         if geom:
             self.overlay.setGeometry(geom[0], geom[1], geom[2], geom[3])
             self.overlay.show()
-            self.overlay.raise_()
+            # 不 raise_（会置顶穿透）：Z 序交给 _link_zorder 依据前台窗口动态决定
+            self._link_zorder()
         self.overlay.set_boxes(rows)
 
     def _on_ended(self, reason):
+        self._follow.stop()
+        self._hwnd = None
         self.overlay.hide()
         if self._eng:
             try:
@@ -493,6 +635,8 @@ class OverlayController(QObject):
 
     def stop(self):
         """结束：先请求线程停止并等待其真正结束，再清理，避免 QThread 运行中被销毁导致进程崩溃。"""
+        self._follow.stop()
+        self._hwnd = None
         w = self._worker
         if w is not None:
             if w.isRunning():
@@ -502,6 +646,8 @@ class OverlayController(QObject):
         self._eng_fini()
 
     def _eng_fini(self):
+        self._follow.stop()
+        self._hwnd = None
         if self._eng:
             try:
                 self._eng.stop()

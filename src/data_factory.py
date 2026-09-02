@@ -80,6 +80,13 @@ def main(argv=None):
         os.makedirs(d, exist_ok=True)
         return d
 
+    # 重建前排空旧的 train/val 划分，避免删除/移除的图片副本残留导致训练用了旧数据
+    for split in ("train", "val"):
+        for sub in ("images", "labels"):
+            d = os.path.join(a.out, split, sub)
+            if os.path.isdir(d):
+                shutil.rmtree(d)
+
     for split, lst in (("train", train_set), ("val", val_set)):
         imd = make(split, "images")
         lad = make(split, "labels")

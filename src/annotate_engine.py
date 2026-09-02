@@ -146,7 +146,9 @@ def _run_fast(a, imgs, cls):
                         max_det=a.max_det, classes=cls, device=a.device)[0]
         stem = os.path.splitext(os.path.basename(img))[0]
         lines = []
-        for box, cid in zip(r.boxes.xyxy, r.boxes.cls):
+        for bi in _dedup_indexes(r.boxes.xyxy, r.boxes.cls):
+            box = r.boxes.xyxy[bi]
+            cid = r.boxes.cls[bi]
             x1, y1, x2, y2 = (float(t) for t in box.tolist())
             W, H = r.orig_shape[1], r.orig_shape[0]
             if W <= 0 or H <= 0:
@@ -176,6 +178,59 @@ def _write_txt(path, lines):
     with open(path, "w", encoding="utf-8") as fh:
         if lines:
             fh.write("\n".join(lines) + "\n")
+
+
+def _iou(a, b):
+    ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
+    ix2, iy2 = min(a[2], b[2]), min(a[3], b[3])
+    iw, ih = max(0.0, ix2 - ix1), max(0.0, iy2 - iy1)
+    inter = iw * ih
+    if inter <= 0:
+        return 0.0
+    aa = (a[2] - a[0]) * (a[3] - a[1])
+    ba = (b[2] - b[0]) * (b[3] - b[1])
+    return inter / (aa + ba - inter + 1e-12)
+
+
+def _inter_area(a, b):
+    ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
+    ix2, iy2 = min(a[2], b[2]), min(a[3], b[3])
+    return max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+
+
+def _dedup_indexes(xyxys, clss, iou_threshold=0.6, contain_threshold=0.8):
+    """去除重复/明显重叠的同类检测框，稳定保留先出现的框。
+
+    YOLO 的 NMS 只按 IoU>0.45 合并"完全相同"的框，因此"大框内套的小盒"、或中等
+    重叠的同类框（IoU 远低于 0.45）会存活，导致自动标注里出现重叠框/嵌套框。
+    这里额外按两条规则去重：
+      1) 与已保留框同类且 IoU≥iou_threshold   → 视作重复；
+      2) 同类且小框面积≥contain_threshold 落在已保留大框内 → 视作嵌套重复，去掉小框。
+    """
+    xs = [b.tolist() for b in xyxys]
+    cs = [int(c) for c in clss]
+    keep = []
+    for i in range(len(xs)):
+        dup = False
+        ai = xs[i]
+        ai_area = max(1.0, (ai[2] - ai[0]) * (ai[3] - ai[1]))
+        for j in keep:
+            if cs[j] != cs[i]:
+                continue
+            bj = xs[j]
+            inter = _inter_area(ai, bj)
+            if inter <= 0:
+                continue
+            bj_area = max(1.0, (bj[2] - bj[0]) * (bj[3] - bj[1]))
+            if inter / (ai_area + bj_area - inter + 1e-12) >= iou_threshold:
+                dup = True
+                break
+            if inter / min(ai_area, bj_area) >= contain_threshold:
+                dup = True
+                break
+        if not dup:
+            keep.append(i)
+    return keep
 
 
 def _run_seg(a, imgs, cls):
@@ -280,7 +335,9 @@ def _seg_one_image(predictor, det, img, a, cls):
 
     predictor.set_image(image)
     lines = []
-    for box, cid in zip(r.boxes.xyxy, r.boxes.cls):
+    for bi in _dedup_indexes(r.boxes.xyxy, r.boxes.cls):
+        box = r.boxes.xyxy[bi]
+        cid = r.boxes.cls[bi]
         x1, y1, x2, y2 = [max(0, min(v, dim)) for v, dim in
                           zip([float(t) for t in box.tolist()], [W, H, W, H])]
         if x2 <= x1 + 1 or y2 <= y1 + 1:

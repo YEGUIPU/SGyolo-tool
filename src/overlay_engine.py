@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import base
@@ -29,7 +30,7 @@ def main(argv=None):
     ap.add_argument("--conf", type=float, default=0.25)
     ap.add_argument("--iou", type=float, default=0.45)
     ap.add_argument("--imgsz", type=int, default=640)
-    ap.add_argument("--device", default="cpu")
+    ap.add_argument("--device", default="auto")
     a = ap.parse_args(argv)
 
     os.environ["YOLO_OFFLINE"] = "1"
@@ -46,9 +47,30 @@ def main(argv=None):
         sys.stdout.write(json.dumps({"ok": False, "err": "未安装 ultralytics，请先联网安装"}) + "\n")
         sys.stdout.flush()
         return 1
+    # 设备自动选择：优先 CUDA GPU（推理快数倍，怪物框才跟得上）；无 GPU 回退 CPU
+    import torch
+    if a.device == "auto":
+        a.device = "0" if torch.cuda.is_available() else "cpu"
     model = YOLO(a.weights)
     sys.stderr.write("[OK] 已加载 %s\n" % a.weights)
+    sys.stderr.write("[OK] 推理设备 = %s\n" % a.device)
     sys.stderr.flush()
+
+    # 从模型自身读类名（训练模型的 data.yaml 不在权重同目录，靠侧文件常加载失败）
+    names = {}
+    try:
+        nm = getattr(model, "names", None)
+        if nm:
+            for k, v in nm.items():
+                try:
+                    names[int(k)] = str(v)
+                except Exception:
+                    continue
+    except Exception:
+        pass
+    # 协议首行：元数据（类名）。EngineProc 在 __init__ 先读这一行来取真实类名。
+    sys.stdout.write(json.dumps({"meta": True, "names": names}, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
 
     for line in sys.stdin:
         p = line.strip()
@@ -59,6 +81,7 @@ def main(argv=None):
         if not os.path.isfile(p):
             out = {"ok": False, "err": "no file"}
         else:
+            t0 = time.time()
             try:
                 r = model.predict(p, conf=a.conf, iou=a.iou, imgsz=a.imgsz,
                                   device=a.device, save=False, verbose=False)[0]
@@ -72,6 +95,8 @@ def main(argv=None):
                                       round(float(x2), 1), round(float(y2), 1)])
                 out = {"ok": True, "n": len(boxes), "w": int(shp[1]), "h": int(shp[0]),
                        "boxes": boxes}
+                sys.stderr.write("[FRAME] t=%.0f ms  n=%d\n" % ((time.time() - t0) * 1000, len(boxes)))
+                sys.stderr.flush()
             except Exception as e:
                 out = {"ok": False, "err": str(e)}
         try:

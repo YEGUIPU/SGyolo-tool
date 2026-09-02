@@ -295,9 +295,20 @@ class Canvas(QWidget):
                 self._tmp_pts.append(self._clamp(p))
                 self.update()
                 return
-            # rect 模式：命中已有框 → 拖动（可整体移动，也可拖角变形）
+            # rect 模式：矩形框只允许四角拉伸、不可整体移动。
+            # 命中已选框的四角 → 拉伸该框；命中其框体（非角）→ 直接原地再拉新框（便于叠加标注，
+            # 不会像以前那样误触发旧框的移动）；命中多边形 → 保持原有整体移动/顶点编辑。
             hit = self._hit_at_screen(pos)
-            if hit:
+            if hit is not None and hit.is_rect:
+                self.selected = hit
+                self.selection_changed.emit(hit)
+                vi = self._hit_vertex(pos)
+                if vi is not None:
+                    self._drag = ("vertex", vi)
+                else:
+                    # 非顶点：在已选框内继续拉新框，便于叠加，避免误拖旧框
+                    self._state = ("rect", self._clamp(p), self._clamp(p))
+            elif hit is not None:
                 self.selected = hit
                 self.selection_changed.emit(hit)
                 self._start_drag(pos)
@@ -372,18 +383,33 @@ class Canvas(QWidget):
 
     def _start_drag(self, screen_pos):
         self._move_delta = None
+        sh = self.selected
+        if sh is None:
+            return
+        if sh.is_rect:
+            # 矩形框不可整体移动（仅四角拉伸由 mousePressEvent 直接进入 vertex）
+            self._drag = None
+            return
         vi = self._hit_vertex(screen_pos)
-        if vi is not None:
-            self._drag = ("vertex", vi)
-        else:
-            self._drag = ("move", 0)
+        self._drag = ("vertex", vi) if vi is not None else ("move", 0)
 
     def _move_vertex(self, vi, imgp):
         if self.selected is None:
             return
-        pts = self.selected.points
-        pts[vi] = self._clamp(imgp)
-        self.selected.points = pts
+        sh = self.selected
+        if sh.is_rect:
+            # 矩形四角拉伸：固定对角角，始终维持轴对齐矩形（不变形、不成平行四边形）
+            # points 布局 [TL, TR, BR, BL]，对角配对 0↔2、1↔3
+            opp = {0: 2, 2: 0, 1: 3, 3: 1}.get(vi)
+            if opp is None:
+                return
+            rx, ry = sh.points[opp]
+            x, y = self._clamp(imgp)
+            sh.points = [[rx, ry], [x, ry], [x, y], [rx, y]]
+        else:
+            pts = list(sh.points)
+            pts[vi] = self._clamp(imgp)
+            sh.points = pts
         self.update()
 
     def _move_selected(self, imgp):
