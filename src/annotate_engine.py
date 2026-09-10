@@ -49,7 +49,8 @@ def log(msg):
 def main(argv=None):
     ap = argparse.ArgumentParser(description="SAM / 检测框 自动标注引擎（离线）")
     ap.add_argument("--images", required=True, help="待标注图片所在目录")
-    ap.add_argument("--det", required=True, help="本地 YOLO 检测权重 .pt")
+    ap.add_argument("--det", required=True,
+                    help="本地 YOLO 权重 .pt / .onnx，或 ncnn 模型目录（含 best_ncnn.param + best_ncnn.bin，自动走本地 ncnn 推理）")
     ap.add_argument("--out", required=True, help="标签输出目录")
     ap.add_argument("--mode", choices=["fast", "seg"], default="fast",
                     help="fast=仅检测框(快,免SAM); seg=YOLO+SAM2精确分割(慢)")
@@ -73,8 +74,12 @@ def main(argv=None):
     if not os.path.isdir(a.images):
         log("[错误] 图片目录不存在: %s" % a.images)
         return 1
-    if not os.path.isfile(a.det):
-        log("[错误] 检测权重不存在: %s（离线模式不下载，请提供本地 .pt）" % a.det)
+    # ★ 2026-09-03：--det 支持两种形态——模型文件(.pt/.onnx) 或 ncnn 模型目录(param+bin)
+    det_is_ncnn_dir = os.path.isdir(a.det) and \
+        os.path.exists(os.path.join(a.det, "best_ncnn.param")) and \
+        os.path.exists(os.path.join(a.det, "best_ncnn.bin"))
+    if not os.path.isfile(a.det) and not det_is_ncnn_dir:
+        log("[错误] 检测权重不存在/不完整: %s（请提供本地 .pt/.onnx，或含 best_ncnn.param+bin 的 ncnn 目录）" % a.det)
         return 1
     if a.mode == "seg":
         if a.sam.lower() != "auto" and not os.path.isfile(a.sam):
@@ -93,33 +98,59 @@ def main(argv=None):
     log("[信息] 找到 %d 张图片 → %s 模式自动标注…" % (len(imgs), "检测框(快速)" if a.mode == "fast" else "SAM2分割(精确)"))
 
     import numpy as np
-    if not base.ensure_ultralytics():
-        return 1
-    from ultralytics import YOLO
 
     cls = None
     if a.classes.strip():
         cls = [int(x) for x in a.classes.replace("，", ",").split(",") if x.strip()]
 
-    log("[信息] det_model=%s" % a.det)
-    log("[信息] 模式=%s  格式=%s" % (a.mode, a.format))
+    log("[信息] det_model=%s  模式=%s  格式=%s" % (a.det, a.mode, a.format))
 
-    # 类别名文件 classes.txt
-    try:
-        det = YOLO(a.det)
-        names = list(det.names.values())
-        with open(os.path.join(a.out, "classes.txt"), "w", encoding="utf-8") as fh:
-            fh.write("\n".join(names))
-        log("[信息] 已写出类别名 classes.txt（%d 类）" % len(names))
-    except Exception as e:
-        log("[警告] 未能读取检测模型类别名: %s" % e)
-
-    # 跑 YOLO 检测，逐图写标签
-    labeled = 0
-    if a.mode == "fast":
-        labeled = _run_fast(a, imgs, cls)
+    if det_is_ncnn_dir:
+        # ★ 2026-09-03：ncnn 模型目录 → 本地 ncnn 推理（免 ultralytics/免 pt）
+        if a.mode == "seg":
+            log("[错误] ncnn 模型不支持 seg(SAM) 模式，请用 --mode fast 或提供 .pt 权重")
+            return 1
+        names = _ncnn_class_names(a.det)
+        if names:
+            with open(os.path.join(a.out, "classes.txt"), "w", encoding="utf-8") as fh:
+                fh.write("\n".join(names))
+            log("[信息] 已写出类别名 classes.txt（%d 类）" % len(names))
+            # ★ 同步到数据集根 classes.txt（GUI「类别管理」面板从这里读——若 out 是 labels/，
+            #   父目录含 images/ 即数据集根，自动覆盖同名文件让 GUI 立刻看到新类名）。
+            try:
+                parent = os.path.abspath(os.path.dirname(a.out))
+                if os.path.isdir(os.path.join(parent, "images")) and \
+                   os.path.abspath(a.out) != parent:
+                    parent_cls = os.path.join(parent, "classes.txt")
+                    if not os.path.exists(parent_cls) or \
+                       open(parent_cls, encoding="utf-8").read().strip() != "\n".join(names):
+                        with open(parent_cls, "w", encoding="utf-8") as fh2:
+                            fh2.write("\n".join(names))
+                        log("[信息] 同步类别名 → %s（GUI 类别管理面板读取此处）" % parent_cls)
+            except Exception as e:
+                log("[警告] 同步数据集根 classes.txt 失败: %s" % e)
+        else:
+            log("[警告] ncnn 目录里没有 metadata.yaml/classes.txt，类别名未知，将用 class_0..N 占位")
+        labeled = _run_ncnn_fast(a, imgs, cls, names)
     else:
-        labeled = _run_seg(a, imgs, cls)
+        if not base.ensure_ultralytics():
+            return 1
+        from ultralytics import YOLO
+        # 类别名文件 classes.txt
+        try:
+            det = YOLO(a.det)
+            names = list(det.names.values())
+            with open(os.path.join(a.out, "classes.txt"), "w", encoding="utf-8") as fh:
+                fh.write("\n".join(names))
+            log("[信息] 已写出类别名 classes.txt（%d 类）" % len(names))
+        except Exception as e:
+            log("[警告] 未能读取检测模型类别名: %s" % e)
+        # 跑 YOLO 检测，逐图写标签
+        labeled = 0
+        if a.mode == "fast":
+            labeled = _run_fast(a, imgs, cls)
+        else:
+            labeled = _run_seg(a, imgs, cls)
 
     label_files = [f for f in glob.glob(os.path.join(a.out, "*.txt"))
                    if os.path.basename(f).lower() != "classes.txt"]
@@ -131,6 +162,161 @@ def main(argv=None):
     print("ANNOTATED_N=%d" % labeled, flush=True)
     print("ANNOTATED_OUT=%s" % a.out, flush=True)
     return 0
+
+
+def _ncnn_class_names(det_dir):
+    """从 ncnn 模型目录读类别名：metadata.yaml 的 names 段优先，回退 classes.txt。
+    迷雾大陆 zip 由 ultralytics 导出，metadata.yaml 形如：\n  names:\n    0: 射手\n    1: 怪物"""
+    import re
+    meta = os.path.join(det_dir, "metadata.yaml")
+    if os.path.exists(meta):
+        out = {}
+        try:
+            for line in open(meta, encoding="utf-8", errors="ignore"):
+                m = re.match(r"^\s*(\d+)\s*:\s*(.+?)\s*$", line.rstrip("\n"))
+                if m:
+                    out[int(m.group(1))] = m.group(2).strip().strip('"\'')
+        except Exception:
+            out = {}
+        if out:
+            return [out[k] for k in sorted(out)]
+    ctxt = os.path.join(det_dir, "classes.txt")
+    if os.path.exists(ctxt):
+        return [l.strip() for l in open(ctxt, encoding="utf-8") if l.strip()]
+    return None
+
+
+def _run_ncnn_fast(a, imgs, cls, names):
+    """fast × ncnn：本地 ncnn 推理（letterbox→YOLO26 无obj 输出→NMS→标签）。
+
+    适配 ultralytics 导出的单输出 ncnn 模型：out0 布局 (4+nc, 8400)，
+    前 4 行 = cx,cy,w,h（640 输入空间像素），后 nc 行 = sigmoid 类别概率。
+    输出标签与 _run_fast 完全一致（bbox=cls cx cy w h 归一化 / poly=4 点）。"""
+    import ncnn
+    from PIL import Image
+    det_dir = a.det
+    net = ncnn.Net()
+    net.opt.use_vulkan_compute = False
+    net.opt.use_fp16_packed = False
+    net.opt.use_fp16_storage = False
+    net.opt.use_fp16_arithmetic = False
+    if net.load_param(os.path.join(det_dir, "best_ncnn.param")) != 0 or \
+       net.load_model(os.path.join(det_dir, "best_ncnn.bin")) != 0:
+        log("[错误] ncnn 模型加载失败: %s" % det_dir)
+        return 0
+    imgsz = a.imgsz or 640
+    conf = a.conf
+    log("[加载] ncnn 模型就绪：%s（imgsz=%d, conf=%.2f, iou=%.2f）" % (det_dir, imgsz, conf, a.iou))
+    n = 0
+    for idx, img in enumerate(imgs, 1):
+        stem = os.path.splitext(os.path.basename(img))[0]
+        try:
+            im = Image.open(img).convert("RGB")
+            W, H = im.size
+            if W <= 0 or H <= 0:
+                continue
+            # letterbox 到 imgsz×imgsz（ultralytics 同款：等比缩放 + 灰边 114 居中）
+            r = min(imgsz / W, imgsz / H)
+            nw, nh = max(1, round(W * r)), max(1, round(H * r))
+            dx, dy = (imgsz - nw) // 2, (imgsz - nh) // 2
+            canvas = Image.new("RGB", (imgsz, imgsz), (114, 114, 114))
+            canvas.paste(im.resize((nw, nh), Image.LANCZOS), (dx, dy))
+            mat_in = ncnn.Mat.from_pixels(canvas.tobytes(), ncnn.Mat.PixelType.PIXEL_RGB, imgsz, imgsz)
+            mat_in.substract_mean_normalize([0.0, 0.0, 0.0], [1 / 255.0] * 3)
+            ex = net.create_extractor()
+            ex.input("in0", mat_in)
+            out = ncnn.Mat()
+            if ex.extract("out0", out) != 0:
+                log("[跳过] %s 推理失败" % stem)
+                continue
+            arr = out.numpy()
+            arr = arr.reshape(arr.shape[0], -1) if arr.ndim > 2 else arr
+            if arr.shape[0] < 5:
+                continue
+            # 收集候选（640 空间）
+            xs, cs, ss = [], [], []
+            nc = arr.shape[0] - 4
+            for i in range(arr.shape[1]):
+                cx, cy, w, h = arr[0, i], arr[1, i], arr[2, i], arr[3, i]
+                if w <= 0 or h <= 0:
+                    continue
+                cl = arr[4:, i]
+                cid = int(cl.argmax())
+                sc = float(cl[cid])
+                if sc < conf:
+                    continue
+                if cls is not None and cid not in cls:
+                    continue
+                xs.append([cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2])
+                cs.append(cid)
+                ss.append(sc)
+            keep = _ncnn_nms(xs, ss, cs, a.iou) if xs else []
+            lines = []
+            for k in keep:
+                x1, y1, x2, y2 = xs[k]
+                cid = cs[k]
+                # 逆 letterbox → 原图像素，clip
+                x1o = max(0.0, min(float(W), (x1 - dx) / r))
+                y1o = max(0.0, min(float(H), (y1 - dy) / r))
+                x2o = max(0.0, min(float(W), (x2 - dx) / r))
+                y2o = max(0.0, min(float(H), (y2 - dy) / r))
+                if x2o - x1o < 1.0 or y2o - y1o < 1.0:
+                    continue
+                cx = (x1o + x2o) / 2 / W
+                cy = (y1o + y2o) / 2 / H
+                bw = (x2o - x1o) / W
+                bh = (y2o - y1o) / H
+                if a.format == "poly":
+                    xs4 = [x1o / W, x2o / W, x2o / W, x1o / W]
+                    ys4 = [y1o / H, y1o / H, y2o / H, y2o / H]
+                    pts = " ".join("%.6f %.6f" % p for p in zip(xs4, ys4))
+                    lines.append("%d %s" % (cid, pts))
+                else:
+                    lines.append("%d %.6f %.6f %.6f %.6f" % (cid, cx, cy, bw, bh))
+            _write_txt(os.path.join(a.out, stem + ".txt"), lines)
+            if lines:
+                n += 1
+        except Exception as e:
+            log("[跳过] %s 处理异常: %s" % (stem, e))
+        if idx % 20 == 0 or idx == len(imgs):
+            log("[进度] %d/%d 张，已标注 %d 张" % (idx, len(imgs), n))
+    log("[完成] ncnn 检测框标注：%d 张" % n)
+    return n
+
+
+def _ncnn_nms(xs, ss, cs, iou_threshold):
+    """按类标准 NMS（同类间按分数降序贪心抑制 IoU>threshold），返回保留下标（保持输入顺序）。"""
+    import numpy as np
+    if not xs:
+        return []
+    arr = np.array(xs, dtype=np.float64)
+    sc = np.array(ss, dtype=np.float64)
+    keep_all = []
+    for cid in sorted(set(cs)):
+        idx = [i for i, c in enumerate(cs) if c == cid]
+        if not idx:
+            continue
+        sub = np.array(idx, dtype=int)
+        o = sub[np.argsort(-sc[sub])]
+        keep = []
+        while o.size > 0:
+            i = int(o[0])
+            keep.append(i)
+            if o.size == 1:
+                break
+            xx1 = np.maximum(arr[i, 0], arr[o[1:], 0])
+            yy1 = np.maximum(arr[i, 1], arr[o[1:], 1])
+            xx2 = np.minimum(arr[i, 2], arr[o[1:], 2])
+            yy2 = np.minimum(arr[i, 3], arr[o[1:], 3])
+            iw = np.maximum(0.0, xx2 - xx1)
+            ih = np.maximum(0.0, yy2 - yy1)
+            inter = iw * ih
+            ai = (arr[i, 2] - arr[i, 0]) * (arr[i, 3] - arr[i, 1])
+            ao = (arr[o[1:], 2] - arr[o[1:], 0]) * (arr[o[1:], 3] - arr[o[1:], 1])
+            iou = inter / (ai + ao - inter + 1e-12)
+            o = o[1:][iou <= iou_threshold]
+        keep_all.extend(keep)
+    return sorted(keep_all)
 
 
 def _run_fast(a, imgs, cls):

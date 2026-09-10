@@ -89,6 +89,8 @@ def main(argv=None):
     ap.add_argument("--weights", help="基础权重 .pt（未续训时必填）")
     ap.add_argument("--imgsz", type=int, default=640)
     ap.add_argument("--epochs", type=int, default=50)
+    ap.add_argument("--patience", type=int, default=-1,
+                    help="早停耐心轮数：验证指标连续 N 轮无提升即提前停止（防止过拟合）。-1/0=不传(用 ultralytics 默认 100)；建议设为总轮数 10%~30%，如 epochs=50 时设 10~15")
     ap.add_argument("--batch", type=int, default=8)
     ap.add_argument("--device", default="cpu")
     ap.add_argument("--workers", type=int, default=0, help="数据加载线程数（Windows 下建议 0，多核可调高）")
@@ -165,7 +167,17 @@ def main(argv=None):
 
     # 续训：优先用已训练工程里的 last.pt/best.pt
     resume_pt = None
-    if a.resume and a.resume not in ("auto", "0", "False", "none", "None"):
+    ra = (a.resume or "").strip().lower()
+    if ra == "auto":
+        # auto = 自动找最近的训练工程权重（workspace/models/Train_*/weights/last.pt 或 best.pt）
+        models_root = os.path.dirname(os.path.abspath(a.out))
+        for wname in ("last.pt", "best.pt"):
+            hits = glob.glob(os.path.join(models_root, "Train_*", "weights", wname))
+            if hits:
+                resume_pt = max(hits, key=os.path.getmtime)
+                log("[信息] 续训(auto)，使用最近工程权重: %s" % resume_pt)
+                break
+    elif a.resume and ra not in ("0", "false", "none", "null"):
         cand = a.resume
         if not os.path.isfile(cand):
             for pat in (os.path.join(a.resume, "weights", "last.pt"),
@@ -185,10 +197,11 @@ def main(argv=None):
         model = YOLO(resume_pt)
         model.add_callback("on_train_epoch_end", _check_stop)
         log("[信息] 续训模式开始（data=%s epochs=%s）" % (a.data, a.epochs))
+        patience_kw = {} if a.patience < 1 else {"patience": a.patience}
         result = model.train(
             data=a.data, epochs=a.epochs, imgsz=a.imgsz, batch=a.batch,
             device=dev, project=a.out, name=a.name, exist_ok=True,
-            resume=True, plots=False, verbose=True, val=True, workers=a.workers, **aug)
+            resume=True, plots=False, verbose=True, val=True, workers=a.workers, **aug, **patience_kw)
     else:
         if not a.weights:
             log("[错误] 未续训时必须提供 --weights（基础权重）")

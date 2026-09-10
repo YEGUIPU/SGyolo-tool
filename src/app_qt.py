@@ -17,6 +17,7 @@
   - 启动时开启 DPI 平滑缩放 PassThrough，跨分辨率/跨缩放比例字体与控件平滑放大。
 """
 import glob
+import io
 import os
 import shutil
 import subprocess
@@ -2477,6 +2478,7 @@ class MainWindow(QMainWindow):
         a_del = menu.addAction("删除标注")
         a_copy = menu.addAction("复制（点击画面以该点为中心粘贴）")
         a_color = menu.addAction("更改类别「%s」标注颜色（永久）…" % cname)
+        a_rename = menu.addAction("重命名类别「%s」（全数据集生效）…" % cname)
         sub = menu.addMenu("设为类别 ▸")
         for i, n in enumerate(names):
             act = sub.addAction("%d  %s" % (i, n))
@@ -2494,6 +2496,8 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("已复制，点击画面以该点为中心粘贴")
         elif chosen is a_color:
             self._set_class_color(sh.class_id)
+        elif chosen is a_rename:
+            self._rename_class(sh.class_id)
         else:
             cid = chosen.data() if chosen.data() is not None else None
             names2 = self.pm.load_classes()
@@ -2519,6 +2523,57 @@ class MainWindow(QMainWindow):
         self.ann_canvas.set_class_color(cid, c.name().upper())
         self._refresh_cur_shapes()
         self.statusBar().showMessage("类别「%s」颜色已永久改为 %s" % (cname, c.name().upper()))
+
+    def _rename_class(self, cid):
+        """重命名某类别（全数据集生效）：
+        - 改 classes.txt / labels.json / class_colors.json（颜色键按类名迁移）
+        - 同步当前数据集的 data.yaml（names 段整段全文本替换；类名仅出现在 names 段，安全）
+        - 标签 txt 的 class_id 不变（数值），因此所有图片的标注无需改
+        - 命名后 UI 立即刷新当前形状列表与所属面板"""
+        from PySide6.QtWidgets import QInputDialog, QMessageBox
+        names = self.pm.load_classes()
+        if not (0 <= cid < len(names)):
+            QMessageBox.warning(self, "重命名", "类别索引无效。")
+            return
+        cname = names[cid]
+        new, ok = QInputDialog.getText(self, "重命名类别", "新名称（当前：%s）:" % cname, text=cname)
+        if not ok:
+            return
+        new = (new or "").strip()
+        if not new:
+            return
+        if new == cname:
+            return
+        if new in names:
+            QMessageBox.warning(self, "重命名", "类别名「%s」已存在，无法重命名。" % new)
+            return
+        # 1. 更新 classes
+        names[cid] = new
+        self.pm.save_classes(names)
+        # 2. 迁移 class_colors.json（按类名键 → 旧名条 rename 到新名）
+        try:
+            colors = self.pm.load_class_colors()
+            if cname in colors:
+                colors[new] = colors.pop(cname)
+                self.pm.save_class_colors(colors)
+        except Exception as e:
+            print("rename colors:", e)
+        # 3. 同步 data.yaml（若存在）：类名仅出现在 names 段，整文件替换安全
+        try:
+            if self.pm.current:
+                yp = os.path.join(self.pm.current, "data.yaml")
+                if os.path.isfile(yp):
+                    with io.open(yp, "r", encoding="utf-8") as f:
+                        ytxt = f.read()
+                    if cname in ytxt:
+                        with io.open(yp, "w", encoding="utf-8") as f:
+                            f.write(ytxt.replace(cname, new))
+        except Exception as e:
+            print("rename yaml:", e)
+        # 4. 刷新 UI：当前形状列表（class_id 不变、显示名变化）+ 类别管理/下拉/列表等
+        self._refresh_cur_shapes()
+        self.statusBar().showMessage("类别「%s」→「%s」已全数据集生效（含 data.yaml）" % (cname, new))
+        # 类别管理 chips 下拉等依赖 names 的面板让用户刷新（切数据集/重启 GUI 自动重画）
 
     # ---- 删除图片 ----
     def _ann_delete_image(self):
@@ -2934,8 +2989,12 @@ class MainWindow(QMainWindow):
         p_wk = QSpinBox(); p_wk.setRange(0, 64); p_wk.setValue(0)
         p_wk.setToolTip("数据加载线程数；Windows 下 0 最稳，多核 CPU 可调到 4~8 提速")
         form.addRow("线程数:", p_wk)
+        p_pat = QSpinBox(); p_pat.setRange(0, 999); p_pat.setValue(30)
+        p_pat.setToolTip("早停耐心轮数：验证指标连续 N 轮无提升即提前停止（防过拟合）。0=关闭；建议设为总轮数 10%~30%（如 50 轮设 10~15，默认 30 偏宽）")
+        form.addRow("早停耐心:", p_pat)
         self.tr_ep, self.tr_batch = p_ep, p_batch
         self.tr_imgsz, self.tr_dev, self.tr_workers = p_imgsz, p_dev, p_wk
+        self.tr_pat = p_pat
 
         # 验证集比例（训练前按此就地重新划分当前数据集，增量/改比例自动生效）
         p_val = QDoubleSpinBox(); p_val.setRange(0.05, 0.9); p_val.setSingleStep(0.05)
@@ -3154,8 +3213,15 @@ class MainWindow(QMainWindow):
                 "--imgsz", self.tr_imgsz.currentText(), "--device", self._dev_arg(),
                 "--workers", str(self.tr_workers.value()),
                 "--name", "train", "--stopfile", stopfile] + aug_args
+        if self.tr_pat.value() > 0:
+            args += ["--patience", str(self.tr_pat.value())]
         if self.ck_resume.isChecked():
-            args += ["--resume", "auto"]
+            # 续训：优先用当前下拉/浏览选中的权重（last.pt/best.pt 或训练工程目录），未选则 auto=找最近 Train_*
+            w = self._resolve_model(self.tr_weights.currentData() or self.tr_weights.currentText())
+            if w and w.lower().endswith((".pt", ".pth")) and os.path.isfile(w):
+                args += ["--resume", w]
+            else:
+                args += ["--resume", "auto"]
         else:
             w = self._resolve_model(self.tr_weights.currentData() or self.tr_weights.currentText())
             args += ["--weights", w]
@@ -3438,6 +3504,8 @@ class MainWindow(QMainWindow):
         exl.addSpacing(6); exl.addWidget(QLabel("目标:")); exl.addWidget(self.ex_target)
         self.ex_shape = QLineEdit("640"); self.ex_shape.setMaximumWidth(56)
         exl.addSpacing(6); exl.addWidget(QLabel("imgsz:")); exl.addWidget(self.ex_shape)
+        self.ck_fp16 = QCheckBox("fp16(半精度)"); self.ck_fp16.setToolTip("勾选后 ncnn 权重体积减半 / onnx 导出 FP16（仅 .pt 源有效）")
+        exl.addSpacing(6); exl.addWidget(self.ck_fp16)
         self.ck_open = QCheckBox("完成后打开"); self.ck_open.setChecked(True)
         exl.addSpacing(6); exl.addWidget(self.ck_open)
         bex = _btn("开始导出", primary=True); bex.clicked.connect(self._ex_run)
@@ -3656,6 +3724,8 @@ class MainWindow(QMainWindow):
         os.makedirs(out, exist_ok=True)
         target = self.ex_target.currentText()
         args = [src, "--out", out, "--target", target]
+        if self.ck_fp16.isChecked():
+            args += ["--fp16"]
         if target == "ncnn" or target == "onnx":
             args += ["--imgsz", self.ex_shape.text()]
         elif src.lower().endswith(".onnx"):

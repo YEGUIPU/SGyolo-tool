@@ -41,14 +41,15 @@ def _find_pnnx():
     return "pnnx"
 
 
-def export_pt_ncnn(src, out_dir, imgsz):
+def export_pt_ncnn(src, out_dir, imgsz, half=False):
     work = tempfile.mkdtemp(prefix="zw_ncnn_")
     name = os.path.splitext(os.path.basename(src))[0]
     tmp = os.path.join(work, os.path.basename(src))
     shutil.copy2(src, tmp)
+    half_kw = ", half=True" if half else ""
     code = ("from ultralytics import YOLO;"
-            "YOLO(r'%s').export(format='ncnn', device='cpu', imgsz=%s)" % (tmp, imgsz or 640))
-    log("[信息] ultralytics 导出 ncnn ...")
+            "YOLO(r'%s').export(format='ncnn', device='cpu', imgsz=%s%s)" % (tmp, imgsz or 640, half_kw))
+    log("[信息] ultralytics 导出 ncnn%s ..." % ("(fp16)" if half else ""))
     r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, errors="replace")
     if r.stdout:
         log(r.stdout.strip()[-1200:])
@@ -63,13 +64,14 @@ def export_pt_ncnn(src, out_dir, imgsz):
     return {"param": param[0], "bin": binf[0], "yaml": yamlf[0] if yamlf else None}
 
 
-def export_pt_onnx(src, out_dir, imgsz):
+def export_pt_onnx(src, out_dir, imgsz, half=False):
     work = tempfile.mkdtemp(prefix="zw_onnx_")
     name = os.path.splitext(os.path.basename(src))[0]
     tmp = os.path.join(work, os.path.basename(src))
     shutil.copy2(src, tmp)
+    half_kw = ", half=True" if half else ""
     code = ("from ultralytics import YOLO;"
-            "YOLO(r'%s').export(format='onnx', device='cpu', imgsz=%s, simplify=True)" % (tmp, imgsz or 640))
+            "YOLO(r'%s').export(format='onnx', device='cpu', imgsz=%s, simplify=True%s)" % (tmp, imgsz or 640, half_kw))
     r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, errors="replace")
     if r.stdout:
         log(r.stdout.strip()[-1200:])
@@ -113,6 +115,8 @@ def main(argv=None):
     ap.add_argument("--target", default="ncnn", choices=["ncnn", "onnx"])
     ap.add_argument("--shape", default="", help="onnx inputshape，如 1,3,640,640")
     ap.add_argument("--imgsz", default="", help="pt 导出 imgsz")
+    ap.add_argument("--fp16", action="store_true",
+                    help="导出 fp16 半精度（仅 .pt 源有效：ncnn bin 体积减半，onnx 输出 FP16）")
     a = ap.parse_args(argv)
 
     src = os.path.normpath(a.src)
@@ -130,15 +134,17 @@ def main(argv=None):
                 return 1
             if not base.ensure_ultralytics():
                 return 1
-            onnx_path = export_pt_onnx(src, a.out, a.imgsz)
+            onnx_path = export_pt_onnx(src, a.out, a.imgsz, a.fp16)
             shutil.copy2(onnx_path, os.path.join(a.out, name + ".onnx"))
             log("[完成] onnx: %s" % os.path.join(a.out, name + ".onnx"))
         else:  # ncnn
             if ext == ".pt":
                 if not base.ensure_ultralytics():
                     return 1
-                files = export_pt_ncnn(src, a.out, a.imgsz)
+                files = export_pt_ncnn(src, a.out, a.imgsz, a.fp16)
             elif ext == ".onnx":
+                if a.fp16:
+                    log("[警告] --fp16 仅对 .pt 源生效（onnx→ncnn 走 pnnx，忽略 fp16）")
                 files = export_onnx_ncnn(_find_pnnx(), src, a.out, a.shape)
             else:
                 log("[错误] 仅支持 .pt / .onnx")
